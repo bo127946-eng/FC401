@@ -9,6 +9,17 @@ constexpr uint32_t kClockTimeout  = 1500000U;
 constexpr uint32_t kStepSpin16M   = 1500000U;
 constexpr uint32_t kStepSpin48M   = kStepSpin16M * 3U;
 
+// PLL под кварц HSE = 25 МГц (BlackPill F401 / F411, PLL48CLK = 48 МГц):
+// VCO = 25 МГц / 25 * 192 = 192 МГц
+// SYSCLK = 192 / 4 = 48 МГц
+// USB (PLL48CLK) = 192 / 4 = 48 МГц
+constexpr uint32_t kHseMhz      = 25U;
+constexpr uint32_t kPllM        = 25U;
+constexpr uint32_t kPllN        = 192U;
+constexpr uint32_t kPllPDiv     = 4U;
+constexpr uint32_t kPllQ        = 4U;
+constexpr uint32_t kUsbTrdt     = 6U;  // HCLK = 48 МГц (>= 32 МГц) -> TRDT = 6 (RM0368 / RM0383)
+
 constexpr uintptr_t kAhb1Base     = 0x40020000UL;
 constexpr uintptr_t kAhb2Base     = 0x50000000UL;
 constexpr uintptr_t kFlashBase    = 0x08000000UL;
@@ -17,30 +28,14 @@ constexpr uintptr_t kScsBase      = 0xE000E000UL;
 constexpr uintptr_t kDbgIdcodeAdr = 0xE0042000UL;
 constexpr uintptr_t kFlashSizeAdr = 0x1FFF7A22UL;
 
-constexpr uint8_t kEp0Mps    = 64U;
-constexpr uint8_t kBulkMps   = 64U;
-constexpr uint8_t kCmdMps    = 8U;
+// Единый размер пакета 64 байта для всех эндпоинтов (EP0, EP1 OUT/IN, EP2 IN)
+constexpr uint8_t kUsbMps    = 64U;
 constexpr int32_t kOtgFsIrqn = 67;
 
 enum class ChipType : uint8_t {
   Unknown = 0U,
   F401    = 1U,
   F411    = 2U
-};
-
-struct XtalPllCfg {
-  uint16_t mhz;
-  uint32_t pll_m;
-  uint32_t pll_n;
-  uint32_t pll_p_div;
-  uint32_t pll_q;
-};
-
-constexpr XtalPllCfg kXtalCandidates[] = {
-    {25U, 25U, 192U, 4U, 4U},
-    {8U,   8U, 192U, 4U, 4U},
-    {12U, 12U, 192U, 4U, 4U},
-    {16U, 16U, 192U, 4U, 4U},
 };
 
 struct DiagInfo {
@@ -222,13 +217,14 @@ inline volatile uint32_t *fifo(uint8_t n) {
   return reinterpret_cast<volatile uint32_t *>(kUsbBase + 0x1000UL + (n * 0x1000UL));
 }
 
-// Device Descriptor: 18 байт
+// Device Descriptor: 18 байт (USB CDC ACM, EP0 MaxPacketSize = 64)
 constexpr uint8_t kDevDesc[] = {
-    18U, 0x01U, 0x00U, 0x02U, 0x02U, 0x02U, 0x00U, kEp0Mps,
+    18U, 0x01U, 0x00U, 0x02U, 0x02U, 0x02U, 0x00U, kUsbMps,
     0x83U, 0x04U, 0x40U, 0x57U, 0x00U, 0x02U, 0U, 2U, 0U, 1U
 };
 
 // Configuration Descriptor: 9 + 9 + 5 + 5 + 4 + 5 + 7 + 9 + 7 + 7 = 67 байт
+// Все эндпоинты (EP2 IN, EP1 OUT, EP1 IN) имеют wMaxPacketSize = 64 байта
 constexpr uint16_t kCfgTotalLen = 67U;
 constexpr uint8_t kCfgDesc[] = {
     9U, 0x02U, static_cast<uint8_t>(kCfgTotalLen & 0xFFU),
@@ -239,10 +235,10 @@ constexpr uint8_t kCfgDesc[] = {
     5U, 0x24U, 0x01U, 0x00U, 0x01U,
     4U, 0x24U, 0x02U, 0x02U,
     5U, 0x24U, 0x06U, 0x00U, 0x01U,
-    7U, 0x05U, 0x82U, 0x03U, kCmdMps, 0x00U, 16U,
+    7U, 0x05U, 0x82U, 0x03U, kUsbMps, 0x00U, 16U,
     9U, 0x04U, 1U, 0U, 2U, 0x0AU, 0x00U, 0x00U, 0U,
-    7U, 0x05U, 0x01U, 0x02U, kBulkMps, 0x00U, 0U,
-    7U, 0x05U, 0x81U, 0x02U, kBulkMps, 0x00U, 0U
+    7U, 0x05U, 0x01U, 0x02U, kUsbMps, 0x00U, 0U,
+    7U, 0x05U, 0x81U, 0x02U, kUsbMps, 0x00U, 0U
 };
 
 // String Descriptor 0 (LANGID 0x0409): 4 байта
@@ -263,29 +259,31 @@ static_assert(sizeof(kLangDesc) == 4U && kLangDesc[0] == 4U, "kLangDesc length m
 static_assert(sizeof(kProdDesc) == 20U && kProdDesc[0] == 20U, "kProdDesc length mismatch");
 
 volatile uint32_t g_ms = 0U;
+volatile bool     g_host_polled = false;
 volatile bool     g_configured = false;
 volatile bool     g_dtr_open = false;
 volatile bool     g_tx_busy = false;
 volatile bool     g_has_addr = false;
-volatile bool     g_addr_applied = false;
 volatile uint8_t  g_addr = 0U;
 volatile bool     g_set_lc = false;
+volatile uint16_t g_lc_rx_len = 0U;
 volatile bool     g_mon_enabled = true;
 volatile uint32_t g_led_pulse_until_ms = 0U;
 volatile uint32_t g_ep0_in_xfrc_cnt = 0U;
 
 const uint8_t * volatile g_ep0_tx_ptr = nullptr;
 volatile uint16_t        g_ep0_tx_rem = 0U;
+volatile bool            g_ep0_need_zlp = false;
 
 LineCoding g_lc = {115200U, 0U, 0U, 8U};
-uint8_t    g_ep0_buf[kEp0Mps];
-uint8_t    g_rx_buf[kBulkMps];
-uint8_t    g_tx_buf[kBulkMps];
+uint8_t    g_ep0_buf[kUsbMps];
+uint8_t    g_rx_buf[kUsbMps];
+uint8_t    g_tx_buf[kUsbMps];
 
-char          g_cmd_line[64] = {0};
+char          g_cmd_line[kUsbMps] = {0};
 size_t        g_cmd_pos = 0U;
 volatile bool g_cmd_ready = false;
-char          g_cmd_copy[64] = {0};
+char          g_cmd_copy[kUsbMps] = {0};
 
 void copy(void *dst, const void *src, size_t n) {
   uint8_t *d = static_cast<uint8_t *>(dst);
@@ -368,6 +366,13 @@ void blinkStep(uint8_t step_count, uint32_t spin_count) {
   spinWait(spin_count);
 }
 
+[[noreturn]] void haltOnInternalClockOnly() {
+  blinkOnce(kStepSpin16M);
+  while (1) {
+    __asm volatile("nop");
+  }
+}
+
 uint32_t millis() {
   __asm volatile("cpsid i" ::: "memory");
   const uint32_t t = g_ms;
@@ -378,28 +383,30 @@ uint32_t millis() {
 void triggerLedPulse(uint32_t duration_ms = 35U) {
   const uint32_t now = millis();
   const uint32_t target = now + duration_ms;
+  __asm volatile("cpsid i" ::: "memory");
   if (g_led_pulse_until_ms == 0U ||
       static_cast<int32_t>(target - g_led_pulse_until_ms) > 0) {
     g_led_pulse_until_ms = target;
   }
+  __asm volatile("cpsie i" ::: "memory");
 }
 
 void ledUpdate(uint32_t now) {
-  if (g_led_pulse_until_ms != 0U) {
-    if (static_cast<int32_t>(now - g_led_pulse_until_ms) < 0) {
-      ledSet(true);
-      return;
-    }
+  uint32_t pulse_until = 0U;
+  __asm volatile("cpsid i" ::: "memory");
+  pulse_until = g_led_pulse_until_ms;
+  if (pulse_until != 0U && static_cast<int32_t>(now - pulse_until) >= 0) {
     g_led_pulse_until_ms = 0U;
+    pulse_until = 0U;
   }
+  __asm volatile("cpsie i" ::: "memory");
 
-  // Пока хост не сконфигурировал устройство или не открыл порт (DTR) — не мигаем
-  if (!g_configured || !g_dtr_open) {
-    ledSet(false);
+  if (pulse_until != 0U) {
+    ledSet(true);
     return;
   }
 
-  ledSet(true);
+  ledSet(g_host_polled);
 }
 
 uint16_t readDevId() {
@@ -435,19 +442,30 @@ bool waitFlagClear(volatile uint32_t *reg, uint32_t mask, uint32_t timeout) {
   return ((*reg & mask) == 0U);
 }
 
-bool startPll48FromCfg(uint32_t pll_m, uint32_t pll_n, uint32_t pll_p_div,
-                       uint32_t pll_q, bool use_hse) {
-  const uint32_t pllp_bits = ((pll_p_div / 2U) - 1U) & 3U;
-  const uint32_t pllsrc_bit = use_hse ? (1U << 22U) : 0U;
+bool clockInitHse25To48Mhz(DiagInfo &info) {
+  flash()->ACR = (1U << 0U) | (1U << 8U) | (1U << 9U) | (1U << 10U);
+
+  rcc()->CR |= (1U << 16U);
+  if (!waitFlagSet(&rcc()->CR, (1U << 17U), kClockTimeout)) {
+    info.src_mhz = 16U;
+    info.from_hsi = true;
+    return false;
+  }
+
+  const uint32_t pllp_bits = ((kPllPDiv / 2U) - 1U) & 3U;
 
   rcc()->CR &= ~(1U << 24U);
   waitFlagClear(&rcc()->CR, (1U << 25U), kClockTimeout);
 
-  rcc()->PLLCFGR = (pll_m << 0U) | (pll_n << 6U) | (pllp_bits << 16U) |
-                   pllsrc_bit | (pll_q << 24U);
+  rcc()->PLLCFGR = (kPllM << 0U) | (kPllN << 6U) | (pllp_bits << 16U) |
+                   (1U << 22U) | (kPllQ << 24U);
 
   rcc()->CR |= (1U << 24U);
-  if (!waitFlagSet(&rcc()->CR, (1U << 25U), kClockTimeout)) return false;
+  if (!waitFlagSet(&rcc()->CR, (1U << 25U), kClockTimeout)) {
+    info.src_mhz = 16U;
+    info.from_hsi = true;
+    return false;
+  }
 
   uint32_t cfgr = rcc()->CFGR;
   cfgr &= ~((0xFU << 4U) | (0x7U << 10U) | (0x7U << 13U) | 0x3U);
@@ -456,31 +474,15 @@ bool startPll48FromCfg(uint32_t pll_m, uint32_t pll_n, uint32_t pll_p_div,
 
   uint32_t sw_t = kClockTimeout;
   while ((((rcc()->CFGR >> 2U) & 3U) != 2U) && (sw_t > 0U)) --sw_t;
-  return (((rcc()->CFGR >> 2U) & 3U) == 2U);
-}
-
-void clockInitAuto48Mhz(DiagInfo &info) {
-  flash()->ACR = (1U << 0U) | (1U << 8U) | (1U << 9U) | (1U << 10U);
-
-  rcc()->CR |= (1U << 16U);
-  const bool hse_rdy = waitFlagSet(&rcc()->CR, (1U << 17U), kClockTimeout);
-
-  if (hse_rdy) {
-    for (size_t i = 0U; i < (sizeof(kXtalCandidates) / sizeof(kXtalCandidates[0])); ++i) {
-      const XtalPllCfg &c = kXtalCandidates[i];
-      if (startPll48FromCfg(c.pll_m, c.pll_n, c.pll_p_div, c.pll_q, true)) {
-        info.src_mhz = c.mhz;
-        info.from_hsi = false;
-        return;
-      }
-    }
+  if (((rcc()->CFGR >> 2U) & 3U) != 2U) {
+    info.src_mhz = 16U;
+    info.from_hsi = true;
+    return false;
   }
 
-  rcc()->CR |= (1U << 0U);
-  waitFlagSet(&rcc()->CR, (1U << 1U), kClockTimeout);
-  startPll48FromCfg(16U, 192U, 4U, 4U, false);
-  info.src_mhz = 16U;
-  info.from_hsi = true;
+  info.src_mhz = static_cast<uint16_t>(kHseMhz);
+  info.from_hsi = false;
+  return true;
 }
 
 void tickInit() {
@@ -489,28 +491,31 @@ void tickInit() {
   systick()->CTRL = (1U << 2U) | (1U << 1U) | (1U << 0U);
 }
 
-// Очистка RxFIFO и TxFIFO как в LL_USB / STM32CubeF4
 void flushRxFifo() {
+  waitFlagSet(&usbG()->GRSTCTL, (1U << 31U), kClockTimeout);
   usbG()->GRSTCTL |= (1U << 4U);
   waitFlagClear(&usbG()->GRSTCTL, (1U << 4U), kClockTimeout);
 }
 
 void flushTxFifo(uint32_t fifo_num) {
+  waitFlagSet(&usbG()->GRSTCTL, (1U << 31U), kClockTimeout);
   usbG()->GRSTCTL = (usbG()->GRSTCTL & ~(0x1FU << 6U)) | ((fifo_num & 0x1FU) << 6U) | (1U << 5U);
   waitFlagClear(&usbG()->GRSTCTL, (1U << 5U), kClockTimeout);
 }
 
 void armEp0Out() {
   UsbOutEpRegs *out0 = epOut(0U);
-  out0->DOEPTSIZ = (1U << 29U) | (1U << 19U) | kEp0Mps;
-  out0->DOEPCTL = (out0->DOEPCTL & ~((1U << 21U) | 3U)) | (1U << 26U) | (1U << 31U);
+  out0->DOEPTSIZ = (3U << 29U) | (1U << 19U) | kUsbMps;
+  out0->DOEPCTL = (out0->DOEPCTL & ~((1U << 21U) | 3U)) |
+                  (1U << 15U) | (1U << 26U) | (1U << 31U);
 }
 
 void ep0InArmChunk(const uint8_t *buf, uint16_t len) {
   UsbInEpRegs *in0 = epIn(0U);
   in0->DIEPINT = (1U << 0U);
   in0->DIEPTSIZ = (1U << 19U) | len;
-  in0->DIEPCTL = (in0->DIEPCTL & ~((1U << 21U) | 3U)) | (1U << 26U) | (1U << 31U);
+  in0->DIEPCTL = (in0->DIEPCTL & ~((1U << 21U) | 3U)) |
+                 (1U << 15U) | (1U << 26U) | (1U << 31U);
 
   if (len > 0U && buf != nullptr) {
     volatile uint32_t *f = fifo(0U);
@@ -528,10 +533,14 @@ void ep0InArmChunk(const uint8_t *buf, uint16_t len) {
 
 void sendNextEp0Chunk() {
   if (g_ep0_tx_ptr != nullptr && g_ep0_tx_rem > 0U) {
-    const uint16_t chunk = (g_ep0_tx_rem > kEp0Mps) ? kEp0Mps : g_ep0_tx_rem;
+    const uint16_t chunk = (g_ep0_tx_rem > kUsbMps) ? kUsbMps : g_ep0_tx_rem;
     ep0InArmChunk(const_cast<const uint8_t *>(g_ep0_tx_ptr), chunk);
     g_ep0_tx_ptr = g_ep0_tx_ptr + chunk;
     g_ep0_tx_rem = static_cast<uint16_t>(g_ep0_tx_rem - chunk);
+  } else if (g_ep0_need_zlp) {
+    g_ep0_need_zlp = false;
+    g_ep0_tx_ptr = nullptr;
+    ep0InArmChunk(nullptr, 0U);
   } else {
     g_ep0_tx_ptr = nullptr;
     g_ep0_tx_rem = 0U;
@@ -542,19 +551,28 @@ void ep0Send(const uint8_t *buf, uint16_t len, uint16_t req_len) {
   const uint16_t n = (len < req_len) ? len : req_len;
   g_ep0_tx_ptr = buf;
   g_ep0_tx_rem = n;
+  g_ep0_need_zlp = (n > 0U) && ((n % kUsbMps) == 0U) && (n < req_len);
   sendNextEp0Chunk();
-  armEp0Out();
 }
 
 void ep0Ack() {
   g_ep0_tx_ptr = nullptr;
   g_ep0_tx_rem = 0U;
+  g_ep0_need_zlp = false;
   ep0InArmChunk(nullptr, 0U);
+}
+
+void ep0Stall() {
+  g_ep0_tx_ptr = nullptr;
+  g_ep0_tx_rem = 0U;
+  g_ep0_need_zlp = false;
+  epIn(0U)->DIEPCTL |= (1U << 21U);
+  armEp0Out();
 }
 
 void writeBulkFifo(uint8_t ep, const uint8_t *src, uint16_t len) {
   UsbInEpRegs *in = epIn(ep);
-  const uint16_t pkt = (len == 0U) ? 1U : static_cast<uint16_t>((len + 63U) / 64U);
+  const uint16_t pkt = (len == 0U) ? 1U : static_cast<uint16_t>((len + (kUsbMps - 1U)) / kUsbMps);
   in->DIEPTSIZ = (static_cast<uint32_t>(pkt) << 19U) | len;
   in->DIEPCTL = (in->DIEPCTL & ~(1U << 21U)) | (1U << 26U) | (1U << 31U);
 
@@ -587,8 +605,8 @@ void readFifo(uint8_t *dst, uint16_t len) {
 
 void armEp1Out() {
   UsbOutEpRegs *out1 = epOut(1U);
-  out1->DOEPTSIZ = (1U << 19U) | kBulkMps;
-  out1->DOEPCTL = (1U << 31U) | (1U << 26U) | (2U << 18U) | kBulkMps;
+  out1->DOEPTSIZ = (1U << 19U) | kUsbMps;
+  out1->DOEPCTL = (1U << 31U) | (1U << 26U) | (1U << 15U) | (2U << 18U) | kUsbMps;
 }
 
 void setupEndpointsAndFifo() {
@@ -596,15 +614,17 @@ void setupEndpointsAndFifo() {
   g_dtr_open = false;
   g_tx_busy = false;
   g_has_addr = false;
-  g_addr_applied = false;
   g_addr = 0U;
   g_set_lc = false;
+  g_lc_rx_len = 0U;
   g_ep0_tx_ptr = nullptr;
   g_ep0_tx_rem = 0U;
+  g_ep0_need_zlp = false;
   g_cmd_pos = 0U;
   g_cmd_ready = false;
   g_lc = {115200U, 0U, 0U, 8U};
   usbD()->DCFG &= ~(0x7FU << 4U);
+  usbD()->DCTL &= ~(1U << 1U);
 
   flushRxFifo();
   flushTxFifo(0x10U);
@@ -612,13 +632,17 @@ void setupEndpointsAndFifo() {
   epIn(0U)->DIEPINT = 0xFFU;
   epIn(1U)->DIEPINT = 0xFFU;
   epIn(2U)->DIEPINT = 0xFFU;
+  epIn(1U)->DIEPTSIZ = 0U;
+  epIn(2U)->DIEPTSIZ = 0U;
   epOut(0U)->DOEPINT = 0xFFU;
   epOut(1U)->DOEPINT = 0xFFU;
 
+  // Всего в USB_OTG_FS F401/F411 доступно 320 слов (1280 байт):
+  // RX = 128 слов, TX0 (EP0) = 64 слова, TX1 (EP1 Bulk) = 64 слова, TX2 (EP2 Int) = 64 слова
   usbG()->GRXFSIZ = 128U;
   usbG()->DIEPTXF0 = (64U << 16U) | 128U;
   usbG()->DIEPTXF[0U] = (64U << 16U) | 192U;
-  usbG()->DIEPTXF[1U] = (16U << 16U) | 256U;
+  usbG()->DIEPTXF[1U] = (64U << 16U) | 256U;
 
   usbD()->DAINTMSK = (1U << 0U) | (1U << 1U) | (1U << 2U) | (1U << 16U) | (1U << 17U);
   usbD()->DOEPMSK = (1U << 0U) | (1U << 3U);
@@ -627,11 +651,10 @@ void setupEndpointsAndFifo() {
 }
 
 void handleSetup(const SetupPkt &p) {
+  g_host_polled = true;
   if (p.bRequest == 0x00U) {
-    // GET_STATUS -> 2 нулевых байта (self-powered / no remote wakeup / no halt)
     return ep0Send(kZeroStatus, sizeof(kZeroStatus), p.wLength);
   } else if (p.bRequest == 0x01U || p.bRequest == 0x03U) {
-    // CLEAR_FEATURE / SET_FEATURE -> ACK
     return ep0Ack();
   } else if (p.bRequest == 0x06U) {
     const uint8_t t = static_cast<uint8_t>(p.wValue >> 8U);
@@ -645,14 +668,13 @@ void handleSetup(const SetupPkt &p) {
   } else if (p.bRequest == 0x05U) {
     g_addr = static_cast<uint8_t>(p.wValue & 0x7FU);
     g_has_addr = true;
-    g_addr_applied = false;
     return ep0Ack();
   } else if (p.bRequest == 0x09U) {
     const bool active_cfg = ((p.wValue & 0xFFU) != 0U);
     g_tx_busy = false;
     if (active_cfg) {
-      epIn(1U)->DIEPCTL = (1U << 15U) | (1U << 28U) | (2U << 18U) | (1U << 22U) | kBulkMps;
-      epIn(2U)->DIEPCTL = (1U << 15U) | (1U << 28U) | (3U << 18U) | (2U << 22U) | kCmdMps;
+      epIn(1U)->DIEPCTL = (1U << 15U) | (1U << 28U) | (2U << 18U) | (1U << 22U) | kUsbMps;
+      epIn(2U)->DIEPCTL = (1U << 15U) | (1U << 28U) | (3U << 18U) | (2U << 22U) | kUsbMps;
       armEp1Out();
       g_configured = true;
       triggerLedPulse(80U);
@@ -660,17 +682,17 @@ void handleSetup(const SetupPkt &p) {
       g_configured = false;
       g_dtr_open = false;
     }
-    ep0Ack();
-    armEp0Out();
-    return;
+    return ep0Ack();
   } else if (p.bRequest == 0x0AU) {
-    // GET_INTERFACE -> alternate setting 0
     return ep0Send(kZeroAlt, sizeof(kZeroAlt), p.wLength);
   } else if (p.bRequest == 0x0BU) {
-    // SET_INTERFACE -> ACK
     return ep0Ack();
   } else if (p.bRequest == 0x20U) {
+    g_ep0_tx_ptr = nullptr;
+    g_ep0_tx_rem = 0U;
+    g_ep0_need_zlp = false;
     g_set_lc = true;
+    g_lc_rx_len = 0U;
     armEp0Out();
     return;
   } else if (p.bRequest == 0x21U) {
@@ -680,54 +702,69 @@ void handleSetup(const SetupPkt &p) {
     if (g_dtr_open) triggerLedPulse(80U);
     return ep0Ack();
   }
-  epIn(0U)->DIEPCTL |= (1U << 21U);
-  armEp0Out();
+  ep0Stall();
 }
 
-void configureUsbPhyForChip(ChipType chip) {
-  (void)chip;
+void configureUsbPhy() {
+  // PWRDWN (1<<16) = Transceiver active, NOVBUSSENS (1<<21) = VBUS sensing disabled (BlackPill PA9 free)
   usbG()->GCCFG = (usbG()->GCCFG & ~((1U << 18U) | (1U << 19U))) | (1U << 16U) | (1U << 21U);
+  // BVALOEN (1<<6) + BVALOVAL (1<<7): принудительно валидная сессия B-device при отключённом PA9
+  usbG()->GOTGCTL |= (1U << 6U) | (1U << 7U);
 }
 
-void usbInit(const DiagInfo &info) {
+void usbInit() {
+  // PA11 (DM), PA12 (DP) -> AF10 (OTG_FS), Very High Speed
   rcc()->AHB1ENR |= (1U << 0U);
   gpioA()->MODER = (gpioA()->MODER & ~((3U << 22U) | (3U << 24U))) | ((2U << 22U) | (2U << 24U));
   gpioA()->OSPEEDR |= (3U << 22U) | (3U << 24U);
   gpioA()->AFR[1U] = (gpioA()->AFR[1U] & ~((0xFU << 12U) | (0xFU << 16U))) |
                      ((10U << 12U) | (10U << 16U));
 
+  // Тактирование USB OTG FS
   rcc()->AHB2ENR |= (1U << 7U);
   spinWait(100000U);
 
+  // PHYSEL (бит 6) + Core Soft Reset (CSRST, бит 0) по последовательности USB_CoreInit в LL_USB
+  usbG()->GUSBCFG |= (1U << 6U);
+  waitFlagSet(&usbG()->GRSTCTL, (1U << 31U), kClockTimeout);
   usbG()->GRSTCTL |= (1U << 0U);
   waitFlagClear(&usbG()->GRSTCTL, (1U << 0U), kClockTimeout);
+  spinWait(100000U);
 
-  usbG()->GUSBCFG = (usbG()->GUSBCFG & ~(1U << 30U)) | (1U << 29U);
+  // FDMOD (бит 30) = Force Device Mode, PHYSEL (бит 6) = 1, FHMOD (бит 29) = 0, TRDT = 6 (биты [13:10])
+  usbG()->GUSBCFG = (usbG()->GUSBCFG & ~((1U << 29U) | (0xFU << 10U))) |
+                    (1U << 30U) | (1U << 6U) | (kUsbTrdt << 10U);
   spinWait(1200000U);
 
-  configureUsbPhyForChip(info.chip);
+  configureUsbPhy();
   spinWait(300000U);
 
-  usbD()->DCFG = (usbD()->DCFG & ~3U) | 3U;
-  usbD()->DCTL = usbD()->DCTL | (1U << 1U);
+  // Full Speed (DSPD = 3), NZLSOHSK (бит 2 = 1)
+  usbD()->DCFG = (usbD()->DCFG & ~3U) | 3U | (1U << 2U);
+  // Soft Disconnect (SDIS, бит 1) перед инициализацией
+  usbD()->DCTL |= (1U << 1U);
   spinWait(300000U);
-  usbD()->DCTL = usbD()->DCTL & ~(1U << 1U);
   setupEndpointsAndFifo();
 
   usbG()->GINTSTS = 0xFFFFFFFFU;
-  usbG()->GINTMSK = (1U << 12U) | (1U << 4U) | (1U << 18U) | (1U << 19U);
+  // USBRST (1<<12), ENUMDNE (1<<13), RXFLVL (1<<4), IEPINT (1<<18), OEPINT (1<<19)
+  usbG()->GINTMSK = (1U << 12U) | (1U << 13U) | (1U << 4U) | (1U << 18U) | (1U << 19U);
   usbG()->GAHBCFG |= (1U << 0U);
 
   nvic()->ICPR[kOtgFsIrqn >> 5U] = (1U << (kOtgFsIrqn & 31U));
   nvic()->IP[kOtgFsIrqn] = (5U << 4U);
   nvic()->ISER[kOtgFsIrqn >> 5U] = (1U << (kOtgFsIrqn & 31U));
+
+  // Подключаем подтяжку D+ (снимаем SDIS)
+  usbD()->DCTL &= ~(1U << 1U);
 }
 
 bool cdcSend(const char *s) {
   if (!g_configured || !g_dtr_open || g_tx_busy) return false;
   size_t n = 0U;
   while (s[n] != '\0') ++n;
-  if (n == 0U || n > kBulkMps) return false;
+  // До 63 байт (меньше 64), чтобы не требовался ZLP после полного 64-байтного пакета
+  if (n == 0U || n >= kUsbMps) return false;
 
   __asm volatile("cpsid i" ::: "memory");
   if (!g_configured || !g_dtr_open || g_tx_busy) {
@@ -750,10 +787,12 @@ void ingestRxBytes(const uint8_t *data, uint16_t len) {
         g_cmd_line[g_cmd_pos] = '\0';
         copy(g_cmd_copy, g_cmd_line, g_cmd_pos + 1U);
         g_cmd_ready = true;
-        g_cmd_pos = 0U;
       }
+      g_cmd_pos = 0U;
     } else if (g_cmd_pos + 1U < sizeof(g_cmd_line)) {
       g_cmd_line[g_cmd_pos++] = ch;
+    } else {
+      g_cmd_pos = 0U;
     }
   }
 }
@@ -779,19 +818,35 @@ extern "C" void OTG_FS_IRQHandler(void) {
 
   if (st & (1U << 12U)) {
     usbG()->GINTSTS = (1U << 12U);
+    g_host_polled = true;
     setupEndpointsAndFifo();
   }
+  if (st & (1U << 13U)) {
+    usbG()->GINTSTS = (1U << 13U);
+    g_set_lc = false;
+    g_lc_rx_len = 0U;
+    epIn(0U)->DIEPCTL &= ~3U;
+    armEp0Out();
+  }
   if (st & (1U << 4U)) {
+    g_host_polled = true;
     const uint32_t rx = usbG()->GRXSTSP;
     const uint8_t ep = static_cast<uint8_t>(rx & 0x0FU);
     const uint16_t cnt = static_cast<uint16_t>((rx >> 4U) & 0x7FFU);
     const uint8_t pkt = static_cast<uint8_t>((rx >> 17U) & 0x0FU);
     if (pkt == 6U) {
-      readFifo(g_ep0_buf, cnt > kEp0Mps ? kEp0Mps : cnt);
+      readFifo(g_ep0_buf, cnt > kUsbMps ? kUsbMps : cnt);
     } else if (pkt == 2U && ep == 0U) {
-      readFifo(g_ep0_buf, cnt > kEp0Mps ? kEp0Mps : cnt);
+      const uint16_t n = cnt > kUsbMps ? kUsbMps : cnt;
+      readFifo(g_ep0_buf, n);
+      if (g_set_lc && g_lc_rx_len < sizeof(LineCoding)) {
+        const uint16_t space = static_cast<uint16_t>(sizeof(LineCoding) - g_lc_rx_len);
+        const uint16_t take = (n < space) ? n : space;
+        copy(reinterpret_cast<uint8_t *>(&g_lc) + g_lc_rx_len, g_ep0_buf, take);
+        g_lc_rx_len = static_cast<uint16_t>(g_lc_rx_len + take);
+      }
     } else if (pkt == 2U && ep == 1U) {
-      const uint16_t n = cnt > kBulkMps ? kBulkMps : cnt;
+      const uint16_t n = cnt > kUsbMps ? kUsbMps : cnt;
       readFifo(g_rx_buf, n);
       ingestRxBytes(g_rx_buf, n);
       triggerLedPulse(30U);
@@ -800,36 +855,44 @@ extern "C" void OTG_FS_IRQHandler(void) {
     }
   }
   if (st & (1U << 19U)) {
-    const uint32_t da = usbD()->DAINT;
+    const uint32_t da = usbD()->DAINT & usbD()->DAINTMSK;
+    const uint32_t oep_msk = usbD()->DOEPMSK | (1U << 3U);
     if (da & (1U << 16U)) {
       UsbOutEpRegs *o0 = epOut(0U);
-      const uint32_t f = o0->DOEPINT;
+      const uint32_t f = o0->DOEPINT & oep_msk;
       if (f & (1U << 3U)) {
-        o0->DOEPINT = (1U << 3U);
+        o0->DOEPINT = (1U << 3U) | (1U << 0U);
+        g_has_addr = false;
+        g_ep0_tx_ptr = nullptr;
+        g_ep0_tx_rem = 0U;
+        g_ep0_need_zlp = false;
         SetupPkt p{};
         copy(&p, g_ep0_buf, sizeof(p));
         handleSetup(p);
-      } else if ((f & (1U << 0U)) && g_set_lc) {
-        o0->DOEPINT = (1U << 0U);
-        g_set_lc = false;
-        copy(&g_lc, g_ep0_buf, sizeof(g_lc));
-        ep0Ack();
       } else if (f & (1U << 0U)) {
         o0->DOEPINT = (1U << 0U);
-        armEp0Out();
+        if (g_set_lc) {
+          g_set_lc = false;
+          g_lc_rx_len = 0U;
+          ep0Ack();
+        } else {
+          armEp0Out();
+        }
       }
     }
     if (da & (1U << 17U)) {
       UsbOutEpRegs *o1 = epOut(1U);
-      if (o1->DOEPINT & (1U << 0U)) o1->DOEPINT = (1U << 0U);
+      const uint32_t f = o1->DOEPINT & oep_msk;
+      if (f & (1U << 0U)) o1->DOEPINT = (1U << 0U);
       armEp1Out();
     }
   }
   if (st & (1U << 18U)) {
-    const uint32_t da = usbD()->DAINT;
+    const uint32_t da = usbD()->DAINT & usbD()->DAINTMSK;
+    const uint32_t iep_msk = usbD()->DIEPMSK;
     if (da & (1U << 0U)) {
       UsbInEpRegs *i0 = epIn(0U);
-      const uint32_t f = i0->DIEPINT;
+      const uint32_t f = i0->DIEPINT & iep_msk;
       if (f & (1U << 0U)) {
         i0->DIEPINT = (1U << 0U);
         ++g_ep0_in_xfrc_cnt;
@@ -837,15 +900,18 @@ extern "C" void OTG_FS_IRQHandler(void) {
           usbD()->DCFG = (usbD()->DCFG & ~(0x7FU << 4U)) |
                          (static_cast<uint32_t>(g_addr) << 4U);
           g_has_addr = false;
-          g_addr_applied = true;
-        } else if (g_ep0_tx_rem > 0U) {
+          armEp0Out();
+        } else if (g_ep0_tx_rem > 0U || g_ep0_need_zlp) {
           sendNextEp0Chunk();
+        } else {
+          armEp0Out();
         }
       }
     }
     if (da & (1U << 1U)) {
       UsbInEpRegs *i1 = epIn(1U);
-      if (i1->DIEPINT & (1U << 0U)) {
+      const uint32_t f = i1->DIEPINT & iep_msk;
+      if (f & (1U << 0U)) {
         i1->DIEPINT = (1U << 0U);
         g_tx_busy = false;
         triggerLedPulse(25U);
@@ -853,7 +919,8 @@ extern "C" void OTG_FS_IRQHandler(void) {
     }
     if (da & (1U << 2U)) {
       UsbInEpRegs *i2 = epIn(2U);
-      if (i2->DIEPINT & (1U << 0U)) i2->DIEPINT = (1U << 0U);
+      const uint32_t f = i2->DIEPINT & iep_msk;
+      if (f & (1U << 0U)) i2->DIEPINT = (1U << 0U);
     }
   }
 }
@@ -866,29 +933,26 @@ extern "C" int _write(int, char *, int n) { return n; }
 int main(void) {
   DiagInfo info{ChipType::Unknown, 0U, 0U, 16U, true};
 
-  // Этап 1: GPIO и светодиод
   ledInit();
   blinkStep(1U, kStepSpin16M);
 
-  // Этап 2: Чтение ID чипа и размера Flash
   info.dev_id = readDevId();
   info.chip = classifyChip(info.dev_id);
   info.flash_kb = detectFlashKb(info.chip);
   blinkStep(2U, kStepSpin16M);
 
-  // Этап 3: Тактирование PLL -> 48 МГц
-  clockInitAuto48Mhz(info);
+  if (!clockInitHse25To48Mhz(info)) {
+    haltOnInternalClockOnly();
+  }
   blinkStep(3U, kStepSpin48M);
 
-  // Этап 4: SysTick 1 кГц
   tickInit();
   blinkStep(4U, kStepSpin48M);
 
-  // Этап 5: USB OTG FS
-  usbInit(info);
+  usbInit();
   blinkStep(5U, kStepSpin48M);
 
-  char msg[kBulkMps] = {0};
+  char msg[kUsbMps] = {0};
   size_t pos = 0U;
   appendStr(msg, pos, sizeof(msg), "CHIP: ");
   appendStr(msg, pos, sizeof(msg), chipName(info.chip));
@@ -898,7 +962,7 @@ int main(void) {
   appendUint(msg, pos, sizeof(msg), info.flash_kb);
   appendStr(msg, pos, sizeof(msg), "K | ");
   appendUint(msg, pos, sizeof(msg), info.src_mhz);
-  appendStr(msg, pos, sizeof(msg), info.from_hsi ? "M(HSI)->48M\r\n" : "M->48M\r\n");
+  appendStr(msg, pos, sizeof(msg), "M->48M\r\n");
 
   uint32_t last_tx = millis();
 
@@ -909,7 +973,7 @@ int main(void) {
     const bool can_cdc = g_configured && g_dtr_open;
 
     if (can_cdc && g_cmd_ready && !g_tx_busy) {
-      char cmd[64];
+      char cmd[kUsbMps];
       __asm volatile("cpsid i" ::: "memory");
       copy(cmd, g_cmd_copy, sizeof(cmd));
       g_cmd_ready = false;
@@ -924,7 +988,7 @@ int main(void) {
       } else if (strEq(cmd, "ping")) {
         if (cdcSend("PONG\r\n")) last_tx = now;
       } else {
-        char resp[kBulkMps] = {0};
+        char resp[kUsbMps] = {0};
         size_t rpos = 0U;
         appendStr(resp, rpos, sizeof(resp), "RX: ");
         appendStr(resp, rpos, sizeof(resp), cmd);
