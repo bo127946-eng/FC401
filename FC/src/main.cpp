@@ -254,6 +254,9 @@ constexpr uint8_t kProdDesc[] = {
     'B', 0U, 'l', 0U, 'a', 0U, 'c', 0U, 'k', 0U, 'P', 0U, 'i', 0U, 'l', 0U, 'l', 0U
 };
 
+constexpr uint8_t kZeroStatus[2] = { 0x00U, 0x00U };
+constexpr uint8_t kZeroAlt[1]    = { 0x00U };
+
 static_assert(sizeof(kDevDesc) == 18U && kDevDesc[0] == 18U, "kDevDesc length mismatch");
 static_assert(sizeof(kCfgDesc) == kCfgTotalLen && kCfgDesc[0] == 9U, "kCfgDesc length mismatch");
 static_assert(sizeof(kLangDesc) == 4U && kLangDesc[0] == 4U, "kLangDesc length mismatch");
@@ -390,7 +393,7 @@ void ledUpdate(uint32_t now) {
     g_led_pulse_until_ms = 0U;
   }
 
-  // Пока хост не сконфигурировал устройство или не открыл порт (DTR) — не мигаем и держим выключенным
+  // Пока хост не сконфигурировал устройство или не открыл порт (DTR) — не мигаем
   if (!g_configured || !g_dtr_open) {
     ledSet(false);
     return;
@@ -486,6 +489,17 @@ void tickInit() {
   systick()->CTRL = (1U << 2U) | (1U << 1U) | (1U << 0U);
 }
 
+// Очистка RxFIFO и TxFIFO как в LL_USB / STM32CubeF4
+void flushRxFifo() {
+  usbG()->GRSTCTL |= (1U << 4U);
+  waitFlagClear(&usbG()->GRSTCTL, (1U << 4U), kClockTimeout);
+}
+
+void flushTxFifo(uint32_t fifo_num) {
+  usbG()->GRSTCTL = (usbG()->GRSTCTL & ~(0x1FU << 6U)) | ((fifo_num & 0x1FU) << 6U) | (1U << 5U);
+  waitFlagClear(&usbG()->GRSTCTL, (1U << 5U), kClockTimeout);
+}
+
 void armEp0Out() {
   UsbOutEpRegs *out0 = epOut(0U);
   out0->DOEPTSIZ = (1U << 29U) | (1U << 19U) | kEp0Mps;
@@ -494,8 +508,8 @@ void armEp0Out() {
 
 void ep0InArmChunk(const uint8_t *buf, uint16_t len) {
   UsbInEpRegs *in0 = epIn(0U);
-  const uint16_t pkt = 1U;
-  in0->DIEPTSIZ = (static_cast<uint32_t>(pkt) << 19U) | len;
+  in0->DIEPINT = (1U << 0U);
+  in0->DIEPTSIZ = (1U << 19U) | len;
   in0->DIEPCTL = (in0->DIEPCTL & ~((1U << 21U) | 3U)) | (1U << 26U) | (1U << 31U);
 
   if (len > 0U && buf != nullptr) {
@@ -592,6 +606,9 @@ void setupEndpointsAndFifo() {
   g_lc = {115200U, 0U, 0U, 8U};
   usbD()->DCFG &= ~(0x7FU << 4U);
 
+  flushRxFifo();
+  flushTxFifo(0x10U);
+
   epIn(0U)->DIEPINT = 0xFFU;
   epIn(1U)->DIEPINT = 0xFFU;
   epIn(2U)->DIEPINT = 0xFFU;
@@ -610,7 +627,13 @@ void setupEndpointsAndFifo() {
 }
 
 void handleSetup(const SetupPkt &p) {
-  if (p.bRequest == 0x06U) {
+  if (p.bRequest == 0x00U) {
+    // GET_STATUS -> 2 нулевых байта (self-powered / no remote wakeup / no halt)
+    return ep0Send(kZeroStatus, sizeof(kZeroStatus), p.wLength);
+  } else if (p.bRequest == 0x01U || p.bRequest == 0x03U) {
+    // CLEAR_FEATURE / SET_FEATURE -> ACK
+    return ep0Ack();
+  } else if (p.bRequest == 0x06U) {
     const uint8_t t = static_cast<uint8_t>(p.wValue >> 8U);
     if (t == 0x01U) return ep0Send(kDevDesc, sizeof(kDevDesc), p.wLength);
     if (t == 0x02U) return ep0Send(kCfgDesc, sizeof(kCfgDesc), p.wLength);
@@ -640,6 +663,12 @@ void handleSetup(const SetupPkt &p) {
     ep0Ack();
     armEp0Out();
     return;
+  } else if (p.bRequest == 0x0AU) {
+    // GET_INTERFACE -> alternate setting 0
+    return ep0Send(kZeroAlt, sizeof(kZeroAlt), p.wLength);
+  } else if (p.bRequest == 0x0BU) {
+    // SET_INTERFACE -> ACK
+    return ep0Ack();
   } else if (p.bRequest == 0x20U) {
     g_set_lc = true;
     armEp0Out();
