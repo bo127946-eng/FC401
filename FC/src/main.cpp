@@ -29,6 +29,7 @@ int main(void);
 
 namespace {
 
+// Частота внешнего кварца: 25U (Black Pill) или 8U
 constexpr uint32_t HSE_CRYSTAL_MHZ    = 25U;
 
 constexpr uint32_t PERIPH_BASE_ADDR   = 0x40000000UL;
@@ -117,6 +118,7 @@ constexpr uint32_t DCTL_SDIS          = (1U << 1);
 
 constexpr uint32_t DIEPCTL_USBAEP     = (1U << 15);
 constexpr uint32_t DIEPCTL_EPTYP_INTR = (3U << 18);
+constexpr uint32_t DIEPCTL_STALL      = (1U << 21);
 constexpr uint32_t DIEPCTL_SD0PID     = (1U << 28);
 constexpr uint32_t DIEPCTL_SNAK       = (1U << 27);
 constexpr uint32_t DIEPCTL_CNAK       = (1U << 26);
@@ -124,6 +126,7 @@ constexpr uint32_t DIEPCTL_EPENA      = (1U << 31);
 
 constexpr uint32_t DOEPCTL_USBAEP     = (1U << 15);
 constexpr uint32_t DOEPCTL_EPTYP_INTR = (3U << 18);
+constexpr uint32_t DOEPCTL_STALL      = (1U << 21);
 constexpr uint32_t DOEPCTL_SD0PID     = (1U << 28);
 constexpr uint32_t DOEPCTL_CNAK       = (1U << 26);
 constexpr uint32_t DOEPCTL_EPENA      = (1U << 31);
@@ -351,11 +354,10 @@ volatile bool     g_usbConfigured = false;
 volatile bool     g_hasNewRx = false;
 volatile bool     g_txBusy = false;
 
-// Этапы диагностики:
-// 1 = старт main, SysTick и GPIO готовы
+// 1 = старт main
 // 2 = initXfireUsbHid завершен
 // 3 = получен USB Reset
-// 4 = прочитаны слова из RXFLVL
+// 4 = после USBRST пришло событие ENUMDNE / IEPINT / OEPINT / RXFLVL
 // 5 = вызван handleSetupPacket для SETUP-пакета
 // 6 = выполнен SET_CONFIGURATION или обмен по EP1
 volatile uint8_t  g_stage = 1U;
@@ -614,7 +616,8 @@ void flushRxFifo() {
 }
 
 void armEp0OutSetup() {
-    otgReg(OTG_DOEPTSIZ0_OFF) = (1U << 29) | (1U << 19) | 8U;
+    otgReg(OTG_DOEPCTL0_OFF) &= ~DOEPCTL_STALL;
+    otgReg(OTG_DOEPTSIZ0_OFF) = (3U << 29) | (1U << 19) | 8U;
     otgReg(OTG_DOEPCTL0_OFF)  = DOEPCTL_EPENA | DOEPCTL_CNAK;
 }
 
@@ -636,6 +639,7 @@ void sendEp0In(const uint8_t* data, uint16_t len, uint16_t reqLen) {
     if (total > 0U) {
         memcpy(g_ep0Buf, data, total);
     }
+    otgReg(OTG_DIEPCTL0_OFF) &= ~DIEPCTL_STALL;
     const uint32_t pktCnt = (total == 0U) ? 1U : ((total + 63U) / 64U);
     otgReg(OTG_DIEPTSIZ0_OFF) = (pktCnt << 19) | total;
     otgReg(OTG_DIEPCTL0_OFF)  = DIEPCTL_CNAK | DIEPCTL_EPENA;
@@ -645,6 +649,7 @@ void sendEp0In(const uint8_t* data, uint16_t len, uint16_t reqLen) {
 }
 
 void sendEp0ZeroStatus() {
+    otgReg(OTG_DIEPCTL0_OFF) &= ~DIEPCTL_STALL;
     otgReg(OTG_DIEPTSIZ0_OFF) = (1U << 19) | 0U;
     otgReg(OTG_DIEPCTL0_OFF)  = DIEPCTL_CNAK | DIEPCTL_EPENA;
 }
@@ -728,7 +733,7 @@ void handleSetupPacket(const uint8_t setup[8]) {
         g_usbConfigured = (wValue != 0U);
         g_txBusy = false;
         if (g_usbConfigured) {
-            g_stage = (g_pktCounter > 0U) ? 6U : 6U;
+            g_stage = 6U;
         } else {
             g_stage = 5U;
         }
@@ -856,6 +861,9 @@ void pollUsbEventsUnlocked() {
         otgReg(OTG_GINTSTS_OFF) = GINT_ENUMDNE;
         otgReg(OTG_DIEPCTL0_OFF) &= ~3U;
         armEp0OutSetup();
+        if (g_stage < 4U) {
+            g_stage = 4U;
+        }
     }
 
     uint32_t rxGuard = 0U;
@@ -888,6 +896,9 @@ void pollUsbEventsUnlocked() {
 
     gintsts = otgReg(OTG_GINTSTS_OFF);
     if ((gintsts & GINT_IEPINT) != 0U) {
+        if (g_stage < 4U) {
+            g_stage = 4U;
+        }
         const uint32_t daint = otgReg(OTG_DAINT_OFF);
         if ((daint & (1U << 0)) != 0U) {
             const uint32_t ep0int = otgReg(OTG_DIEPINT0_OFF);
@@ -912,6 +923,9 @@ void pollUsbEventsUnlocked() {
 
     gintsts = otgReg(OTG_GINTSTS_OFF);
     if ((gintsts & GINT_OEPINT) != 0U) {
+        if (g_stage < 4U) {
+            g_stage = 4U;
+        }
         const uint32_t daint = otgReg(OTG_DAINT_OFF);
         if ((daint & (1U << 16)) != 0U) {
             const uint32_t doep0 = otgReg(OTG_DOEPINT0_OFF);
