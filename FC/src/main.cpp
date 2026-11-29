@@ -132,7 +132,6 @@ constexpr uint32_t DIEPINT_XFRC       = (1U << 0);
 constexpr uint32_t DOEPINT_XFRC       = (1U << 0);
 constexpr uint32_t DOEPINT_STUP       = (1U << 3);
 
-// --- Структуры регистров STM32F411 ---
 struct GpioReg {
     volatile uint32_t MODER;
     volatile uint32_t OTYPER;
@@ -212,7 +211,6 @@ inline volatile uint32_t& otgFifo(uint32_t epNum) {
     return *reinterpret_cast<volatile uint32_t*>(base);
 }
 
-// --- Биты RCC / PWR / FLASH / SysTick ---
 constexpr uint32_t RCC_CR_HSEON           = (1U << 16);
 constexpr uint32_t RCC_CR_HSERDY          = (1U << 17);
 constexpr uint32_t RCC_CR_PLLON           = (1U << 24);
@@ -252,103 +250,95 @@ constexpr uint32_t SYSTICK_CTRL_ENABLE    = (1U << 0);
 constexpr uint32_t SYSTICK_CTRL_TICKINT   = (1U << 1);
 constexpr uint32_t SYSTICK_CTRL_CLKSOURCE = (1U << 2);
 
-// --- Параметры XFire HID 64B IN/OUT ---
 constexpr uint8_t  XFIRE_EP_SIZE = 64U;
 constexpr uint16_t XFIRE_VID     = 0x1209U;
 constexpr uint16_t XFIRE_PID     = 0xAF11U;
 
-// Black Pill: LED на PC13 (активный низкий уровень: 0 = горит, 1 = погашен)
 constexpr uint32_t LED_PIN_NUM   = 13U;
 constexpr uint32_t LED_PIN_MASK  = (1U << LED_PIN_NUM);
 
-// HID Report Descriptor: Vendor Defined (0xFF00), 64B IN и 64B OUT (без Report ID)
 constexpr uint8_t kXfireHidReportDesc[] = {
-    0x06, 0x00, 0xFF,       // Usage Page (Vendor Defined 0xFF00)
-    0x09, 0x01,             // Usage (0x01)
-    0xA1, 0x01,             // Collection (Application)
+    0x06, 0x00, 0xFF,
+    0x09, 0x01,
+    0xA1, 0x01,
 
-    0x09, 0x02,             //   Usage (0x02) -> IN
-    0x15, 0x00,             //   Logical Minimum (0)
-    0x26, 0xFF, 0x00,       //   Logical Maximum (255)
-    0x75, 0x08,             //   Report Size (8)
-    0x95, XFIRE_EP_SIZE,    //   Report Count (64)
-    0x81, 0x02,             //   Input (Data, Var, Abs)
+    0x09, 0x02,
+    0x15, 0x00,
+    0x26, 0xFF, 0x00,
+    0x75, 0x08,
+    0x95, XFIRE_EP_SIZE,
+    0x81, 0x02,
 
-    0x09, 0x03,             //   Usage (0x03) -> OUT
-    0x15, 0x00,             //   Logical Minimum (0)
-    0x26, 0xFF, 0x00,       //   Logical Maximum (255)
-    0x75, 0x08,             //   Report Size (8)
-    0x95, XFIRE_EP_SIZE,    //   Report Count (64)
-    0x91, 0x02,             //   Output (Data, Var, Abs)
+    0x09, 0x03,
+    0x15, 0x00,
+    0x26, 0xFF, 0x00,
+    0x75, 0x08,
+    0x95, XFIRE_EP_SIZE,
+    0x91, 0x02,
 
-    0xC0                    // End Collection
+    0xC0
 };
 
 constexpr uint16_t kHidReportDescLen = sizeof(kXfireHidReportDesc);
-constexpr uint16_t kConfigTotalLen   = 9U + 9U + 9U + 7U + 7U; // 41 байт
+constexpr uint16_t kConfigTotalLen   = 9U + 9U + 9U + 7U + 7U;
 
 constexpr uint8_t kDeviceDesc[18] = {
-    18U,                // bLength
-    0x01U,              // bDescriptorType (Device)
-    0x00U, 0x02U,       // bcdUSB 2.00
-    0x00U,              // bDeviceClass (Interface-defined)
-    0x00U,              // bDeviceSubClass
-    0x00U,              // bDeviceProtocol
-    XFIRE_EP_SIZE,      // bMaxPacketSize0 (64)
+    18U,
+    0x01U,
+    0x00U, 0x02U,
+    0x00U,
+    0x00U,
+    0x00U,
+    XFIRE_EP_SIZE,
     static_cast<uint8_t>(XFIRE_VID & 0xFFU),
     static_cast<uint8_t>((XFIRE_VID >> 8) & 0xFFU),
     static_cast<uint8_t>(XFIRE_PID & 0xFFU),
     static_cast<uint8_t>((XFIRE_PID >> 8) & 0xFFU),
-    0x00U, 0x01U,       // bcdDevice 1.00
-    1U,                 // iManufacturer ("XFire")
-    2U,                 // iProduct ("XFire")
-    3U,                 // iSerialNumber ("XFIRE-F411-01")
-    1U                  // bNumConfigurations
+    0x00U, 0x01U,
+    1U,
+    2U,
+    3U,
+    1U
 };
 
 constexpr uint8_t kConfigDesc[kConfigTotalLen] = {
-    // Configuration Descriptor
     9U, 0x02U,
     static_cast<uint8_t>(kConfigTotalLen & 0xFFU),
     static_cast<uint8_t>((kConfigTotalLen >> 8) & 0xFFU),
-    1U,                 // bNumInterfaces
-    1U,                 // bConfigurationValue
-    0U,                 // iConfiguration
-    0x80U,              // bmAttributes (Bus Powered)
-    50U,                // bMaxPower (100 mA)
+    1U,
+    1U,
+    0U,
+    0x80U,
+    50U,
 
-    // Interface Descriptor (HID)
     9U, 0x04U,
-    0U,                 // bInterfaceNumber
-    0U,                 // bAlternateSetting
-    2U,                 // bNumEndpoints (EP1 IN + EP1 OUT)
-    0x03U,              // bInterfaceClass (HID)
-    0x00U,              // bInterfaceSubClass
-    0x00U,              // bInterfaceProtocol
-    2U,                 // iInterface ("XFire")
+    0U,
+    0U,
+    2U,
+    0x03U,
+    0x00U,
+    0x00U,
+    2U,
 
-    // HID Descriptor
     9U, 0x21U,
-    0x11U, 0x01U,       // bcdHID 1.11
-    0x00U,              // bCountryCode
-    1U,                 // bNumDescriptors
-    0x22U,              // bDescriptorType (Report)
+    0x11U, 0x01U,
+    0x00U,
+    1U,
+    0x22U,
     static_cast<uint8_t>(kHidReportDescLen & 0xFFU),
     static_cast<uint8_t>((kHidReportDescLen >> 8) & 0xFFU),
 
-    // Endpoint 1 IN (0x81)
     7U, 0x05U,
-    0x81U,              // bEndpointAddress
-    0x03U,              // bmAttributes (Interrupt)
+    0x81U,
+    0x03U,
     XFIRE_EP_SIZE, 0x00U,
-    1U,                 // bInterval (1 ms)
+    1U,
 
-    // Endpoint 1 OUT (0x01)
     7U, 0x05U,
-    0x01U,              // bEndpointAddress
-    0x03U,              // bmAttributes (Interrupt)
+    0x01U,
+    0x03U,
     XFIRE_EP_SIZE, 0x00U,
-    1U                  // bInterval (1 ms)
+    1U
 };
 
 constexpr uint8_t kLangDesc[4] = { 4U, 0x03U, 0x09U, 0x04U };
@@ -416,7 +406,6 @@ void configureClock25Mhz() {
     while ((rcc()->CR & RCC_CR_HSERDY) == 0U) {
     }
 
-    // HSE 25 MHz / 25 * 192 = 192 MHz VCO -> /2 = 96 MHz SYSCLK, /4 = 48 MHz USB OTG FS
     rcc()->PLLCFGR = (25U << RCC_PLLCFGR_PLLM_Pos) |
                      (192U << RCC_PLLCFGR_PLLN_Pos) |
                      (0U << RCC_PLLCFGR_PLLP_Pos) |
@@ -450,7 +439,6 @@ void configureGpio() {
     rcc()->AHB1ENR |= (RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_GPIOCEN);
     (void)rcc()->AHB1ENR;
 
-    // PC13 как push-pull выход
     gpioC()->MODER &= ~(3U << (LED_PIN_NUM * 2U));
     gpioC()->MODER |=  (1U << (LED_PIN_NUM * 2U));
     gpioC()->OTYPER &= ~LED_PIN_MASK;
@@ -458,11 +446,9 @@ void configureGpio() {
     gpioC()->OSPEEDR |=  (1U << (LED_PIN_NUM * 2U));
     gpioC()->PUPDR &= ~(3U << (LED_PIN_NUM * 2U));
 
-    // PA9 (VBUS): вход без подтяжек, чтобы не мешал
     gpioA()->MODER &= ~(3U << (9U * 2U));
     gpioA()->PUPDR &= ~(3U << (9U * 2U));
 
-    // PA11 (DM) и PA12 (DP) в AF10 (OTG_FS)
     for (uint32_t pin = 11U; pin <= 12U; ++pin) {
         gpioA()->MODER &= ~(3U << (pin * 2U));
         gpioA()->MODER |=  (2U << (pin * 2U));
@@ -589,26 +575,26 @@ void handleSetupPacket(const uint8_t setup[8]) {
 
     (void)wIndex;
 
-    if (bRequest == 0x05U) { // SET_ADDRESS
+    if (bRequest == 0x05U) {
         g_pendingSetAddr = static_cast<uint8_t>(wValue & 0x7FU);
         g_hasPendingAddr = true;
         sendEp0ZeroStatus();
         return;
     }
 
-    if (bRequest == 0x06U) { // GET_DESCRIPTOR
+    if (bRequest == 0x06U) {
         const uint8_t descType  = static_cast<uint8_t>((wValue >> 8) & 0xFFU);
         const uint8_t descIndex = static_cast<uint8_t>(wValue & 0xFFU);
 
-        if (descType == 0x01U) { // Device
+        if (descType == 0x01U) {
             sendEp0In(kDeviceDesc, sizeof(kDeviceDesc), wLength);
             return;
         }
-        if (descType == 0x02U) { // Configuration
+        if (descType == 0x02U) {
             sendEp0In(kConfigDesc, sizeof(kConfigDesc), wLength);
             return;
         }
-        if (descType == 0x03U) { // String
+        if (descType == 0x03U) {
             uint16_t slen = 0U;
             const uint8_t* sptr = buildStringDesc(descIndex, slen);
             if (sptr != nullptr) {
@@ -616,13 +602,13 @@ void handleSetupPacket(const uint8_t setup[8]) {
                 return;
             }
         }
-        if (descType == 0x22U) { // HID Report Descriptor
+        if (descType == 0x22U) {
             sendEp0In(kXfireHidReportDesc, kHidReportDescLen, wLength);
             return;
         }
     }
 
-    if (bRequest == 0x09U) { // SET_CONFIGURATION
+    if (bRequest == 0x09U) {
         g_usbConfigured = (wValue != 0U);
         g_txBusy = false;
         otgReg(OTG_DIEPCTL1_OFF) = DIEPCTL_USBAEP | DIEPCTL_EPTYP_INTR | DIEPCTL_SD0PID | DIEPCTL_SNAK | XFIRE_EP_SIZE;
@@ -631,7 +617,7 @@ void handleSetupPacket(const uint8_t setup[8]) {
         return;
     }
 
-    if ((bmRequestType & 0x60U) == 0x20U && bRequest == 0x0AU) { // HID SET_IDLE
+    if ((bmRequestType & 0x60U) == 0x20U && bRequest == 0x0AU) {
         sendEp0ZeroStatus();
         return;
     }
@@ -641,6 +627,7 @@ void handleSetupPacket(const uint8_t setup[8]) {
 
 void onUsbReset() {
     g_usbConfigured = false;
+    g_pendingSetAddr = 0U;
     g_hasPendingAddr = false;
     g_txBusy = false;
     g_hasNewRx = false;
@@ -649,8 +636,8 @@ void onUsbReset() {
     flushRxFifo();
 
     otgReg(OTG_DCFG_OFF) &= ~(0x7FU << 4);
+    otgReg(OTG_DIEPCTL0_OFF) &= ~3U;
 
-    // FIFO allocation (32-bit words): RX=128, TX0=32, TX1=32
     otgReg(OTG_GRXFSIZ_OFF)  = 128U;
     otgReg(OTG_DIEPTXF0_OFF) = (32U << 16) | 128U;
     otgReg(OTG_DIEPTXF1_OFF) = (32U << 16) | 160U;
@@ -736,7 +723,7 @@ void pollUsbEventsUnlocked() {
     gintsts = otgReg(OTG_GINTSTS_OFF);
     if ((gintsts & GINT_ENUMDNE) != 0U) {
         otgReg(OTG_GINTSTS_OFF) = GINT_ENUMDNE;
-        otgReg(OTG_DIEPCTL0_OFF) &= ~3U; // MPS = 64
+        otgReg(OTG_DIEPCTL0_OFF) &= ~3U;
         armEp0OutSetup();
     }
 
@@ -876,67 +863,58 @@ extern "C" void OTG_FS_IRQHandler(void) {
 
 using IsrHandlerFn = void (*)(void);
 
-// Таблица векторов STM32F411xE (CMSIS / ST): индексы 0..15 ядро, 16..101 => IRQ 0..85
 extern "C" __attribute__((section(".isr_vector"), aligned(4), used))
 const IsrHandlerFn g_vectorTable[] = {
-    reinterpret_cast<IsrHandlerFn>(&_estack), // idx   0: Initial SP
-    Reset_Handler,                              // idx   1: Reset
-    NMI_Handler,                                // idx   2: NMI
-    HardFault_Handler,                          // idx   3: HardFault
-    MemManage_Handler,                          // idx   4: MemManage
-    BusFault_Handler,                           // idx   5: BusFault
-    UsageFault_Handler,                         // idx   6: UsageFault
-    nullptr, nullptr, nullptr, nullptr,         // idx   7..10: Reserved
-    SVC_Handler,                                // idx  11: SVCall
-    DebugMon_Handler,                           // idx  12: DebugMonitor
-    nullptr,                                    // idx  13: Reserved
-    PendSV_Handler,                             // idx  14: PendSV
-    SysTick_Handler,                            // idx  15: SysTick
-    // External interrupts IRQ 0..85 (table index 16..101)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ  0..3   (idx 16..19)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ  4..7   (idx 20..23)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ  8..11  (idx 24..27)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 12..15  (idx 28..31)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 16..19  (idx 32..35)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 20..23  (idx 36..39)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 24..27  (idx 40..43)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 28..31  (idx 44..47)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 32..35  (idx 48..51)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 36..39  (idx 52..55)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 40..43  (idx 56..59)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 44..47  (idx 60..63)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 48..51  (idx 64..67)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 52..55  (idx 68..71)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 56..59  (idx 72..75)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 60..63  (idx 76..79)
+    reinterpret_cast<IsrHandlerFn>(&_estack),
+    Reset_Handler,
+    NMI_Handler,
+    HardFault_Handler,
+    MemManage_Handler,
+    BusFault_Handler,
+    UsageFault_Handler,
+    nullptr, nullptr, nullptr, nullptr,
+    SVC_Handler,
+    DebugMon_Handler,
+    nullptr,
+    PendSV_Handler,
+    SysTick_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler,
-    OTG_FS_IRQHandler,                                                // IRQ 67 OTG_FS (idx 83)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 68..71  (idx 84..87)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 72..75  (idx 88..91)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 76..79  (idx 92..95)
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 80..83  (idx 96..99)
-    Default_Handler, Default_Handler                                  // IRQ 84..85  (idx 100..101)
+    OTG_FS_IRQHandler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler
 };
 
 int main(void) {
     configureSysTick96Mhz();
     configureGpio();
 
-    // 1. 1 секунда в самом начале — светодиод горит
     ledOn();
     delayMs(1000U);
 
-    // 2. 1 секунда — тушим светодиод
     ledOff();
     delayMs(1000U);
 
-    // 3. Инициализация USB HID ("XFire")
     initXfireUsbHid();
 
     while (true) {
         pollUsbEvents();
 
-        // 4. Если телефон/хост определил и смонтировал устройство — снова загорается светодиод
         if (g_usbConfigured) {
             ledOn();
         } else {
