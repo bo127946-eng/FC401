@@ -1,5 +1,5 @@
-#include <cstdint>
-#include <cstring>
+#include <stdint.h>
+#include <string.h>
 
 #include "stm32f4xx.h"
 #include "tusb.h"
@@ -190,13 +190,13 @@ void captureOutPacket(const uint8_t* data, uint16_t len) {
         return;
     }
     const size_t n = (len < XFIRE_EP_SIZE) ? static_cast<size_t>(len) : XFIRE_EP_SIZE;
-    std::memset(g_rxPacket, 0, XFIRE_EP_SIZE);
-    std::memcpy(g_rxPacket, data, n);
+    memset(g_rxPacket, 0, XFIRE_EP_SIZE);
+    memcpy(g_rxPacket, data, n);
     g_rxReady = true;
 }
 
 void prepareInPacket(const uint8_t* rxData, uint8_t* txData) {
-    std::memset(txData, 0, XFIRE_EP_SIZE);
+    memset(txData, 0, XFIRE_EP_SIZE);
 
     // Заголовок ответа XFire + 32-битный счётчик пакетов
     txData[0] = static_cast<uint8_t>('X');
@@ -262,7 +262,7 @@ extern "C" uint16_t const* tud_descriptor_string_cb(uint8_t index, uint16_t lang
             return nullptr;
     }
 
-    size_t len = std::strlen(text);
+    size_t len = strlen(text);
     if (len > 62U) {
         len = 62U;
     }
@@ -304,7 +304,7 @@ extern "C" uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
         return 0U;
     }
     const size_t n = (reqlen < XFIRE_EP_SIZE) ? static_cast<size_t>(reqlen) : XFIRE_EP_SIZE;
-    std::memcpy(buffer, g_txPacket, n);
+    memcpy(buffer, g_txPacket, n);
     return static_cast<uint16_t>(n);
 }
 
@@ -337,7 +337,7 @@ int main(void) {
         if (g_rxReady) {
             __disable_irq();
             uint8_t rxCopy[XFIRE_EP_SIZE];
-            std::memcpy(rxCopy, g_rxPacket, XFIRE_EP_SIZE);
+            memcpy(rxCopy, g_rxPacket, XFIRE_EP_SIZE);
             g_rxReady = false;
             __enable_irq();
 
