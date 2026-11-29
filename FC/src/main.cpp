@@ -43,6 +43,7 @@ constexpr uint32_t GPIOC_BASE_ADDR    = AHB1PERIPH_BASE + 0x0800UL;
 constexpr uint32_t RCC_BASE_ADDR      = AHB1PERIPH_BASE + 0x3800UL;
 constexpr uint32_t FLASH_R_BASE_ADDR  = AHB1PERIPH_BASE + 0x3C00UL;
 constexpr uint32_t PWR_BASE_ADDR      = APB1PERIPH_BASE + 0x7000UL;
+constexpr uint32_t RTC_BASE_ADDR      = APB1PERIPH_BASE + 0x2800UL;
 constexpr uint32_t USB_OTG_FS_BASE    = AHB2PERIPH_BASE + 0x00000UL;
 
 constexpr uint32_t SCS_BASE_ADDR      = 0xE000E000UL;
@@ -165,11 +166,35 @@ struct RccReg {
     uint32_t RESERVED2;
     volatile uint32_t APB1ENR;
     volatile uint32_t APB2ENR;
+    uint32_t RESERVED3[2];
+    volatile uint32_t AHB1LPENR;
+    volatile uint32_t AHB2LPENR;
+    volatile uint32_t AHB3LPENR;
+    uint32_t RESERVED4;
+    volatile uint32_t APB1LPENR;
+    volatile uint32_t APB2LPENR;
+    uint32_t RESERVED5[2];
+    volatile uint32_t BDCR;
+    volatile uint32_t CSR;
 };
 
 struct PwrReg {
     volatile uint32_t CR;
     volatile uint32_t CSR;
+};
+
+struct RtcReg {
+    volatile uint32_t TR;
+    volatile uint32_t DR;
+    volatile uint32_t CR;
+    volatile uint32_t ISR;
+    volatile uint32_t PRER;
+    volatile uint32_t WUTR;
+    volatile uint32_t CALIBR;
+    volatile uint32_t ALRMAR;
+    volatile uint32_t ALRMBR;
+    volatile uint32_t WPR;
+    volatile uint32_t SSR;
 };
 
 struct FlashReg {
@@ -201,6 +226,7 @@ inline GpioReg*    gpioA()   { return reinterpret_cast<GpioReg*>(GPIOA_BASE_ADDR
 inline GpioReg*    gpioC()   { return reinterpret_cast<GpioReg*>(GPIOC_BASE_ADDR); }
 inline RccReg*     rcc()     { return reinterpret_cast<RccReg*>(RCC_BASE_ADDR); }
 inline PwrReg*     pwr()     { return reinterpret_cast<PwrReg*>(PWR_BASE_ADDR); }
+inline RtcReg*     rtc()     { return reinterpret_cast<RtcReg*>(RTC_BASE_ADDR); }
 inline FlashReg*   flash()   { return reinterpret_cast<FlashReg*>(FLASH_R_BASE_ADDR); }
 inline SysTickReg* sysTick() { return reinterpret_cast<SysTickReg*>(SYSTICK_BASE_ADDR); }
 inline NvicReg*    nvic()    { return reinterpret_cast<NvicReg*>(NVIC_BASE_ADDR); }
@@ -244,7 +270,17 @@ constexpr uint32_t RCC_AHB2ENR_OTGFSEN    = (1U << 7);
 constexpr uint32_t RCC_APB1ENR_PWREN      = (1U << 28);
 constexpr uint32_t RCC_APB2ENR_SYSCFGEN   = (1U << 14);
 
+constexpr uint32_t PWR_CR_DBP             = (1U << 8);
 constexpr uint32_t PWR_CR_VOS_SCALE1      = (3U << 14);
+
+constexpr uint32_t RCC_BDCR_LSEON         = (1U << 0);
+constexpr uint32_t RCC_BDCR_LSERDY        = (1U << 1);
+constexpr uint32_t RCC_BDCR_RTCSEL_LSE    = (1U << 8);
+constexpr uint32_t RCC_BDCR_RTCEN         = (1U << 15);
+
+constexpr uint32_t RTC_ISR_INIT           = (1U << 7);
+constexpr uint32_t RTC_ISR_INITF          = (1U << 6);
+constexpr uint32_t RTC_ISR_RSF            = (1U << 5);
 
 constexpr uint32_t FLASH_ACR_LATENCY_3WS  = (3U << 0);
 constexpr uint32_t FLASH_ACR_PRFTEN       = (1U << 8);
@@ -355,18 +391,21 @@ volatile uint32_t g_tickMs = 0U;
 volatile bool     g_usbConfigured = false;
 volatile bool     g_hasNewRx = false;
 volatile bool     g_txBusy = false;
+volatile bool     g_hseReady = false;
+volatile uint32_t g_lseElapsedMs = 0U;
 
-// 1 = старт main
-// 2 = initXfireUsbHid завершен
-// 3 = получен 1-й USB Reset
+// 2 = HSE (25 МГц) не завелся, работа на HSI
+// 3 = получен 1-й USB Reset (тактирование по LSE в норме)
 // 4 = после USBRST поднят ENUMDNE (bit 13) или OEPINT (bit 19) или RXFLVL
 // 5 = вызван handleSetupPacket для SETUP-пакета
 // 6 = выполнен SET_CONFIGURATION или обмен по EP1
 // 7 = получено >= 2 USB Reset (повторный сброс шины)
-volatile uint8_t  g_stage = 1U;
+// 8 = рассинхрон SysTick и эталонного часового кварца LSE (32.768 кГц)
+// 9 = часовой кварц LSE (32.768 кГц) не запустился
+volatile uint8_t  g_stage = 3U;
 volatile uint32_t g_resetCount = 0U;
 
-uint8_t  g_blinkTarget = 1U;
+uint8_t  g_blinkTarget = 3U;
 uint8_t  g_blinkCount  = 0U;
 bool     g_blinkLedOn  = false;
 bool     g_blinkPause  = false;
@@ -476,7 +515,6 @@ void configureClockSafe() {
     (void)rcc()->APB1ENR;
     pwr()->CR |= PWR_CR_VOS_SCALE1;
 
-    // Безопасный возврат на HSI перед отключением PLL после перезагрузки из DFU
     if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) != RCC_CFGR_SWS_HSI) {
         rcc()->CFGR &= ~RCC_CFGR_SW_MASK;
         rcc()->CFGR |= RCC_CFGR_SW_HSI;
@@ -498,13 +536,14 @@ void configureClockSafe() {
 
     bool useHse = false;
     rcc()->CR |= RCC_CR_HSEON;
-    for (uint32_t wait = 0U; wait < 200000U; ++wait) {
+    for (uint32_t wait = 0U; wait < 300000U; ++wait) {
         if ((rcc()->CR & RCC_CR_HSERDY) != 0U) {
             useHse = true;
             break;
         }
         nopDelay();
     }
+    g_hseReady = useHse;
 
     if (useHse) {
         const uint32_t pllm = (HSE_CRYSTAL_MHZ == 8U) ? 8U : 25U;
@@ -547,6 +586,73 @@ void configureClockSafe() {
         }
         nopDelay();
     }
+}
+
+uint8_t verifyClockAgainstLse32k() {
+    if (!g_hseReady) {
+        return 2U;
+    }
+
+    pwr()->CR |= PWR_CR_DBP;
+    (void)pwr()->CR;
+
+    rcc()->BDCR |= RCC_BDCR_LSEON;
+    bool lseOk = false;
+    for (uint32_t wait = 0U; wait < 1500000U; ++wait) {
+        if ((rcc()->BDCR & RCC_BDCR_LSERDY) != 0U) {
+            lseOk = true;
+            break;
+        }
+        nopDelay();
+    }
+
+    if (!lseOk) {
+        return 9U;
+    }
+
+    if ((rcc()->BDCR & RCC_BDCR_RTCEN) == 0U) {
+        rcc()->BDCR &= ~(3U << 8);
+        rcc()->BDCR |= (RCC_BDCR_RTCSEL_LSE | RCC_BDCR_RTCEN);
+    }
+
+    // Снимаем защиту записи RTC и переводим в режим инициализации для 1 Гц от 32.768 кГц
+    rtc()->WPR = 0xCAU;
+    rtc()->WPR = 0x53U;
+    rtc()->ISR |= RTC_ISR_INIT;
+    uint32_t initGuard = 0U;
+    while ((rtc()->ISR & RTC_ISR_INITF) == 0U && initGuard < 300000U) {
+        ++initGuard;
+        nopDelay();
+    }
+
+    if ((rtc()->ISR & RTC_ISR_INITF) != 0U) {
+        // PREDIV_A = 127 (деление на 128), PREDIV_S = 255 (деление на 256) => 32768 / (128 * 256) = 1 Гц
+        rtc()->PRER = (127U << 16) | 255U;
+        rtc()->ISR &= ~RTC_ISR_INIT;
+    }
+    rtc()->WPR = 0xFFU;
+
+    const uint32_t startTr = rtc()->TR;
+    const uint32_t startTick = getTickMs();
+    uint32_t guard = 0U;
+    while (rtc()->TR == startTr && guard < 12000000U) {
+        ++guard;
+        nopDelay();
+    }
+
+    if (rtc()->TR == startTr) {
+        return 9U;
+    }
+
+    const uint32_t elapsedMs = getTickMs() - startTick;
+    g_lseElapsedMs = elapsedMs;
+
+    // При корректных 96 МГц за 1 эталонную секунду LSE должно пройти ~1000 мс
+    if (elapsedMs < 850U || elapsedMs > 1200U) {
+        return 8U;
+    }
+
+    return 3U;
 }
 
 void configureSysTick96Mhz() {
@@ -770,7 +876,9 @@ void onUsbReset() {
     g_hasNewRx = false;
 
     ++g_resetCount;
-    g_stage = (g_resetCount >= 2U) ? 7U : 3U;
+    if (g_stage == 3U || g_stage == 7U) {
+        g_stage = (g_resetCount >= 2U) ? 7U : 3U;
+    }
 
     otgReg(OTG_GUSBCFG_OFF) |= (GUSBCFG_PHYSEL | GUSBCFG_FDMOD);
 
@@ -830,7 +938,6 @@ void initXfireUsbHid() {
     otgReg(OTG_GAHBCFG_OFF) |= (GAHBCFG_GINTMSK | GAHBCFG_TXFELVL);
 
     otgReg(OTG_DCTL_OFF) &= ~DCTL_SDIS;
-    g_stage = 2U;
 }
 
 void sendXfireInPacket(const uint8_t pkt[XFIRE_EP_SIZE]) {
@@ -1076,11 +1183,12 @@ const IsrHandlerFn g_vectorTable[102] = {
 int main(void) {
     configureSysTick96Mhz();
     configureGpio();
-    g_stage = 1U;
     indicateStageBlocking(1U);
 
+    const uint8_t clkStage = verifyClockAgainstLse32k();
+    g_stage = clkStage;
+
     initXfireUsbHid();
-    indicateStageBlocking(2U);
 
     const uint32_t t0 = getTickMs();
     g_blinkTarget = g_stage;
