@@ -1,4 +1,4 @@
-TARGET    = xfire_f411
+TARGET    = fc401
 BUILD_DIR = build
 
 CXX_SRCS  = src/main.cpp
