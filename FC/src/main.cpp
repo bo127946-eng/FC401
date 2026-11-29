@@ -1,8 +1,6 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "tusb.h"
-
 namespace {
 
 // --- Базовые адреса периферии STM32F411CEU6 (RM0383) ---
@@ -17,7 +15,6 @@ constexpr uint32_t GPIOC_BASE_ADDR    = AHB1PERIPH_BASE + 0x0800UL;
 constexpr uint32_t RCC_BASE_ADDR      = AHB1PERIPH_BASE + 0x3800UL;
 constexpr uint32_t FLASH_R_BASE_ADDR  = AHB1PERIPH_BASE + 0x3C00UL;
 constexpr uint32_t PWR_BASE_ADDR      = APB1PERIPH_BASE + 0x7000UL;
-constexpr uint32_t SYSCFG_BASE_ADDR   = APB2PERIPH_BASE + 0x3800UL;
 constexpr uint32_t USB_OTG_FS_BASE    = AHB2PERIPH_BASE + 0x00000UL;
 
 constexpr uint32_t SCS_BASE_ADDR      = 0xE000E000UL;
@@ -26,16 +23,90 @@ constexpr uint32_t NVIC_BASE_ADDR     = SCS_BASE_ADDR + 0x0100UL;
 
 constexpr uint32_t OTG_FS_IRQ_NUM     = 67U;
 
-// Регистры ядра OTG_FS для обхода PA9 (VBUS sense)
-constexpr uint32_t OTG_FS_GOTGCTL_OFFSET = 0x0000UL;
-constexpr uint32_t OTG_FS_GCCFG_OFFSET  = 0x0038UL;
+// --- Смещения регистров USB OTG FS (STM32F411 RM0383) ---
+constexpr uint32_t OTG_GOTGCTL_OFF    = 0x0000UL;
+constexpr uint32_t OTG_GAHBCFG_OFF    = 0x0008UL;
+constexpr uint32_t OTG_GUSBCFG_OFF    = 0x000CUL;
+constexpr uint32_t OTG_GRSTCTL_OFF    = 0x0010UL;
+constexpr uint32_t OTG_GINTSTS_OFF    = 0x0014UL;
+constexpr uint32_t OTG_GINTMSK_OFF    = 0x0018UL;
+constexpr uint32_t OTG_GRXSTSP_OFF    = 0x001CUL;
+constexpr uint32_t OTG_GRXFSIZ_OFF    = 0x0024UL;
+constexpr uint32_t OTG_DIEPTXF0_OFF   = 0x0028UL;
+constexpr uint32_t OTG_GCCFG_OFF      = 0x0038UL;
+constexpr uint32_t OTG_DIEPTXF1_OFF   = 0x0104UL;
 
-constexpr uint32_t GOTGCTL_BVALOEN      = (1U << 6);
-constexpr uint32_t GOTGCTL_BVALOVAL     = (1U << 7);
+constexpr uint32_t OTG_DCFG_OFF       = 0x0800UL;
+constexpr uint32_t OTG_DCTL_OFF       = 0x0804UL;
+constexpr uint32_t OTG_DIEPMSK_OFF    = 0x0810UL;
+constexpr uint32_t OTG_DOEPMSK_OFF    = 0x0814UL;
+constexpr uint32_t OTG_DAINT_OFF      = 0x0818UL;
+constexpr uint32_t OTG_DAINTMSK_OFF   = 0x081CUL;
 
-constexpr uint32_t GCCFG_PWRDWN         = (1U << 16);
-constexpr uint32_t GCCFG_VBDEN          = (1U << 21); // На части ядер/ревизий бит 21 = NOVBUSSENS/VBDEN
+constexpr uint32_t OTG_DIEPCTL0_OFF   = 0x0900UL;
+constexpr uint32_t OTG_DIEPINT0_OFF   = 0x0908UL;
+constexpr uint32_t OTG_DIEPTSIZ0_OFF  = 0x0910UL;
+constexpr uint32_t OTG_DIEPCTL1_OFF   = 0x0920UL;
+constexpr uint32_t OTG_DIEPINT1_OFF   = 0x0928UL;
+constexpr uint32_t OTG_DIEPTSIZ1_OFF  = 0x0930UL;
 
+constexpr uint32_t OTG_DOEPCTL0_OFF   = 0x0B00UL;
+constexpr uint32_t OTG_DOEPINT0_OFF   = 0x0B08UL;
+constexpr uint32_t OTG_DOEPTSIZ0_OFF  = 0x0B10UL;
+constexpr uint32_t OTG_DOEPCTL1_OFF   = 0x0B20UL;
+constexpr uint32_t OTG_DOEPINT1_OFF   = 0x0B28UL;
+constexpr uint32_t OTG_DOEPTSIZ1_OFF  = 0x0B30UL;
+
+constexpr uint32_t OTG_FIFO0_OFF      = 0x1000UL;
+constexpr uint32_t OTG_FIFO1_OFF      = 0x2000UL;
+
+// --- Битовые маски USB OTG FS ---
+constexpr uint32_t GOTGCTL_BVALOEN    = (1U << 6);
+constexpr uint32_t GOTGCTL_BVALOVAL   = (1U << 7);
+
+constexpr uint32_t GAHBCFG_GINTMSK    = (1U << 0);
+constexpr uint32_t GAHBCFG_TXFELVL    = (1U << 7);
+
+constexpr uint32_t GUSBCFG_TOCAL_MASK = (7U << 0);
+constexpr uint32_t GUSBCFG_PHYSEL     = (1U << 6);
+constexpr uint32_t GUSBCFG_TRDT_16BIT = (6U << 10);
+constexpr uint32_t GUSBCFG_FDMOD      = (1U << 30);
+
+constexpr uint32_t GRSTCTL_CSRST      = (1U << 0);
+constexpr uint32_t GRSTCTL_RXFFLSH    = (1U << 4);
+constexpr uint32_t GRSTCTL_TXFFLSH    = (1U << 5);
+
+constexpr uint32_t GINT_RXFLVL        = (1U << 4);
+constexpr uint32_t GINT_USBSUSP       = (1U << 11);
+constexpr uint32_t GINT_USBRST        = (1U << 12);
+constexpr uint32_t GINT_ENUMDNE       = (1U << 13);
+constexpr uint32_t GINT_IEPINT        = (1U << 18);
+constexpr uint32_t GINT_OEPINT        = (1U << 19);
+constexpr uint32_t GINT_WKUPIINT      = (1U << 31);
+
+constexpr uint32_t GCCFG_PWRDWN       = (1U << 16);
+constexpr uint32_t GCCFG_VBDEN        = (1U << 21);
+
+constexpr uint32_t DCTL_SDIS          = (1U << 1);
+
+constexpr uint32_t DIEPCTL_USBAEP     = (1U << 15);
+constexpr uint32_t DIEPCTL_EPTYP_INTR = (3U << 18);
+constexpr uint32_t DIEPCTL_SD0PID     = (1U << 28);
+constexpr uint32_t DIEPCTL_SNAK       = (1U << 27);
+constexpr uint32_t DIEPCTL_CNAK       = (1U << 26);
+constexpr uint32_t DIEPCTL_EPENA      = (1U << 31);
+
+constexpr uint32_t DOEPCTL_USBAEP     = (1U << 15);
+constexpr uint32_t DOEPCTL_EPTYP_INTR = (3U << 18);
+constexpr uint32_t DOEPCTL_SD0PID     = (1U << 28);
+constexpr uint32_t DOEPCTL_CNAK       = (1U << 26);
+constexpr uint32_t DOEPCTL_EPENA      = (1U << 31);
+
+constexpr uint32_t DIEPINT_XFRC       = (1U << 0);
+constexpr uint32_t DOEPINT_XFRC       = (1U << 0);
+constexpr uint32_t DOEPINT_STUP       = (1U << 3);
+
+// --- Структуры регистров STM32F411 ---
 struct GpioReg {
     volatile uint32_t MODER;
     volatile uint32_t OTYPER;
@@ -77,14 +148,6 @@ struct FlashReg {
     volatile uint32_t ACR;
 };
 
-struct SyscfgReg {
-    volatile uint32_t MEMRMP;
-    volatile uint32_t PMC;
-    volatile uint32_t EXTICR[4];
-    uint32_t RESERVED[2];
-    volatile uint32_t CMPCR;
-};
-
 struct SysTickReg {
     volatile uint32_t CTRL;
     volatile uint32_t LOAD;
@@ -111,19 +174,19 @@ inline GpioReg*    gpioC()   { return reinterpret_cast<GpioReg*>(GPIOC_BASE_ADDR
 inline RccReg*     rcc()     { return reinterpret_cast<RccReg*>(RCC_BASE_ADDR); }
 inline PwrReg*     pwr()     { return reinterpret_cast<PwrReg*>(PWR_BASE_ADDR); }
 inline FlashReg*   flash()   { return reinterpret_cast<FlashReg*>(FLASH_R_BASE_ADDR); }
-inline SyscfgReg*  syscfg()  { return reinterpret_cast<SyscfgReg*>(SYSCFG_BASE_ADDR); }
 inline SysTickReg* sysTick() { return reinterpret_cast<SysTickReg*>(SYSTICK_BASE_ADDR); }
 inline NvicReg*    nvic()    { return reinterpret_cast<NvicReg*>(NVIC_BASE_ADDR); }
 
-inline volatile uint32_t& otgGotgctl() {
-    return *reinterpret_cast<volatile uint32_t*>(USB_OTG_FS_BASE + OTG_FS_GOTGCTL_OFFSET);
+inline volatile uint32_t& otgReg(uint32_t offset) {
+    return *reinterpret_cast<volatile uint32_t*>(USB_OTG_FS_BASE + offset);
 }
 
-inline volatile uint32_t& otgGccfg() {
-    return *reinterpret_cast<volatile uint32_t*>(USB_OTG_FS_BASE + OTG_FS_GCCFG_OFFSET);
+inline volatile uint32_t& otgFifo(uint32_t epNum) {
+    const uint32_t base = USB_OTG_FS_BASE + ((epNum == 0U) ? OTG_FIFO0_OFF : OTG_FIFO1_OFF);
+    return *reinterpret_cast<volatile uint32_t*>(base);
 }
 
-// --- Битовые маски регистров ---
+// --- Биты RCC / PWR / FLASH / SysTick ---
 constexpr uint32_t RCC_CR_HSEON           = (1U << 16);
 constexpr uint32_t RCC_CR_HSERDY          = (1U << 17);
 constexpr uint32_t RCC_CR_PLLON           = (1U << 24);
@@ -163,7 +226,7 @@ constexpr uint32_t SYSTICK_CTRL_ENABLE    = (1U << 0);
 constexpr uint32_t SYSTICK_CTRL_TICKINT   = (1U << 1);
 constexpr uint32_t SYSTICK_CTRL_CLKSOURCE = (1U << 2);
 
-// --- Параметры устройства XFire и HID 64B IN/OUT ---
+// --- Параметры XFire HID 64B IN/OUT ---
 constexpr uint8_t  XFIRE_EP_SIZE = 64U;
 constexpr uint16_t XFIRE_VID     = 0x1209U;
 constexpr uint16_t XFIRE_PID     = 0xAF11U;
@@ -172,76 +235,111 @@ constexpr uint16_t XFIRE_PID     = 0xAF11U;
 constexpr uint32_t LED_PIN_NUM   = 13U;
 constexpr uint32_t LED_PIN_MASK  = (1U << LED_PIN_NUM);
 
-enum StringDescId : uint8_t {
-    STRID_LANGID = 0U,
-    STRID_MANUFACTURER,
-    STRID_PRODUCT,
-    STRID_SERIAL
-};
-
-constexpr const char* kXfireManufacturer = "XFire";
-constexpr const char* kXfireProduct      = "XFire";
-constexpr const char* kXfireSerial       = "XFIRE-F411-01";
-
-// HID Report Descriptor: Vendor Defined (0xFF00), 64 байта IN и 64 байта OUT, без Report ID
+// HID Report Descriptor: Vendor Defined (0xFF00), 64B IN и 64B OUT (без Report ID)
 constexpr uint8_t kXfireHidReportDesc[] = {
     0x06, 0x00, 0xFF,       // Usage Page (Vendor Defined 0xFF00)
     0x09, 0x01,             // Usage (0x01)
     0xA1, 0x01,             // Collection (Application)
 
-    // IN Report: 64 байта (Device -> Host)
-    0x09, 0x02,             //   Usage (0x02)
+    0x09, 0x02,             //   Usage (0x02) -> IN
     0x15, 0x00,             //   Logical Minimum (0)
     0x26, 0xFF, 0x00,       //   Logical Maximum (255)
-    0x75, 0x08,             //   Report Size (8 bits)
+    0x75, 0x08,             //   Report Size (8)
     0x95, XFIRE_EP_SIZE,    //   Report Count (64)
     0x81, 0x02,             //   Input (Data, Var, Abs)
 
-    // OUT Report: 64 байта (Host -> Device)
-    0x09, 0x03,             //   Usage (0x03)
+    0x09, 0x03,             //   Usage (0x03) -> OUT
     0x15, 0x00,             //   Logical Minimum (0)
     0x26, 0xFF, 0x00,       //   Logical Maximum (255)
-    0x75, 0x08,             //   Report Size (8 bits)
+    0x75, 0x08,             //   Report Size (8)
     0x95, XFIRE_EP_SIZE,    //   Report Count (64)
     0x91, 0x02,             //   Output (Data, Var, Abs)
 
     0xC0                    // End Collection
 };
 
-constexpr tusb_desc_device_t kXfireDeviceDesc = {
-    .bLength            = sizeof(tusb_desc_device_t),
-    .bDescriptorType    = TUSB_DESC_DEVICE,
-    .bcdUSB             = 0x0200U,
-    .bDeviceClass       = 0x00U,
-    .bDeviceSubClass    = 0x00U,
-    .bDeviceProtocol    = 0x00U,
-    .bMaxPacketSize0    = CFG_TUD_ENDPOINT0_SIZE,
-    .idVendor           = XFIRE_VID,
-    .idProduct          = XFIRE_PID,
-    .bcdDevice          = 0x0100U,
-    .iManufacturer      = STRID_MANUFACTURER,
-    .iProduct           = STRID_PRODUCT,
-    .iSerialNumber      = STRID_SERIAL,
-    .bNumConfigurations = 0x01U
+constexpr uint16_t kHidReportDescLen = sizeof(kXfireHidReportDesc);
+constexpr uint16_t kConfigTotalLen   = 9U + 9U + 9U + 7U + 7U; // 41 байт
+
+constexpr uint8_t kDeviceDesc[18] = {
+    18U,                // bLength
+    0x01U,              // bDescriptorType (Device)
+    0x00U, 0x02U,       // bcdUSB 2.00
+    0x00U,              // bDeviceClass (Interface-defined)
+    0x00U,              // bDeviceSubClass
+    0x00U,              // bDeviceProtocol
+    XFIRE_EP_SIZE,      // bMaxPacketSize0 (64)
+    static_cast<uint8_t>(XFIRE_VID & 0xFFU),
+    static_cast<uint8_t>((XFIRE_VID >> 8) & 0xFFU),
+    static_cast<uint8_t>(XFIRE_PID & 0xFFU),
+    static_cast<uint8_t>((XFIRE_PID >> 8) & 0xFFU),
+    0x00U, 0x01U,       // bcdDevice 1.00
+    1U,                 // iManufacturer ("XFire")
+    2U,                 // iProduct ("XFire")
+    3U,                 // iSerialNumber ("XFIRE-F411-01")
+    1U                  // bNumConfigurations
 };
 
-constexpr uint8_t  EPNUM_XFIRE_HID_OUT = 0x01U;
-constexpr uint8_t  EPNUM_XFIRE_HID_IN  = 0x81U;
-constexpr uint16_t XFIRE_CONFIG_LEN    = TUD_CONFIG_DESC_LEN + TUD_HID_INOUT_DESC_LEN;
+constexpr uint8_t kConfigDesc[kConfigTotalLen] = {
+    // Configuration Descriptor
+    9U, 0x02U,
+    static_cast<uint8_t>(kConfigTotalLen & 0xFFU),
+    static_cast<uint8_t>((kConfigTotalLen >> 8) & 0xFFU),
+    1U,                 // bNumInterfaces
+    1U,                 // bConfigurationValue
+    0U,                 // iConfiguration
+    0x80U,              // bmAttributes (Bus Powered)
+    50U,                // bMaxPower (100 mA)
 
-constexpr uint8_t kXfireConfigDesc[] = {
-    TUD_CONFIG_DESCRIPTOR(1U, 1U, 0U, XFIRE_CONFIG_LEN, 0x00U, 100U),
-    TUD_HID_INOUT_DESCRIPTOR(0U, STRID_PRODUCT, HID_ITF_PROTOCOL_NONE,
-                             sizeof(kXfireHidReportDesc), EPNUM_XFIRE_HID_OUT,
-                             EPNUM_XFIRE_HID_IN, XFIRE_EP_SIZE, 1U)
+    // Interface Descriptor (HID)
+    9U, 0x04U,
+    0U,                 // bInterfaceNumber
+    0U,                 // bAlternateSetting
+    2U,                 // bNumEndpoints (EP1 IN + EP1 OUT)
+    0x03U,              // bInterfaceClass (HID)
+    0x00U,              // bInterfaceSubClass
+    0x00U,              // bInterfaceProtocol
+    2U,                 // iInterface ("XFire")
+
+    // HID Descriptor
+    9U, 0x21U,
+    0x11U, 0x01U,       // bcdHID 1.11
+    0x00U,              // bCountryCode
+    1U,                 // bNumDescriptors
+    0x22U,              // bDescriptorType (Report)
+    static_cast<uint8_t>(kHidReportDescLen & 0xFFU),
+    static_cast<uint8_t>((kHidReportDescLen >> 8) & 0xFFU),
+
+    // Endpoint 1 IN (0x81)
+    7U, 0x05U,
+    0x81U,              // bEndpointAddress
+    0x03U,              // bmAttributes (Interrupt)
+    XFIRE_EP_SIZE, 0x00U,
+    1U,                 // bInterval (1 ms)
+
+    // Endpoint 1 OUT (0x01)
+    7U, 0x05U,
+    0x01U,              // bEndpointAddress
+    0x03U,              // bmAttributes (Interrupt)
+    XFIRE_EP_SIZE, 0x00U,
+    1U                  // bInterval (1 ms)
 };
+
+constexpr uint8_t kLangDesc[4] = { 4U, 0x03U, 0x09U, 0x04U };
 
 volatile uint32_t g_tickMs = 0U;
-uint8_t  g_rxPacket[XFIRE_EP_SIZE] = {0};
-uint8_t  g_txPacket[XFIRE_EP_SIZE] = {0};
-volatile bool g_rxReady = false;
-uint32_t g_txCounter = 0U;
-uint16_t g_strDescBuf[64] = {0};
+volatile bool     g_usbConfigured = false;
+volatile bool     g_hasNewRx = false;
+volatile bool     g_txBusy = false;
+
+uint8_t  g_rxBuf[XFIRE_EP_SIZE] = {0};
+uint8_t  g_txBuf[XFIRE_EP_SIZE] = {0};
+uint8_t  g_ep0Buf[64] = {0};
+uint8_t  g_strBuf[64] = {0};
+uint32_t g_pktCounter = 0U;
+
+uint8_t  g_pendingSetAddr = 0U;
+bool     g_hasPendingAddr = false;
 
 inline uint32_t enterCritical() {
     uint32_t primask = 0U;
@@ -277,22 +375,12 @@ void delayMs(uint32_t ms) {
     }
 }
 
-void enableOtgFsInterrupt() {
-    nvic()->IP[OTG_FS_IRQ_NUM] = static_cast<uint8_t>(5U << 4);
-    nvic()->ISER[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
-}
-
-// Отключаем зависимость от PA9 (VBUS):
-// - принудительно разрешаем и выставляем B-session valid (BVALOEN | BVALOVAL)
-// - включаем питание PHY (PWRDWN) и отключаем VBUS sensing на PA9
 void ignoreVbusPa9() {
-    otgGotgctl() |= (GOTGCTL_BVALOEN | GOTGCTL_BVALOVAL);
-    otgGccfg() |= GCCFG_PWRDWN;
-    otgGccfg() &= ~GCCFG_VBDEN;
+    otgReg(OTG_GOTGCTL_OFF) |= (GOTGCTL_BVALOEN | GOTGCTL_BVALOVAL);
+    otgReg(OTG_GCCFG_OFF)  |= GCCFG_PWRDWN;
+    otgReg(OTG_GCCFG_OFF)  &= ~GCCFG_VBDEN;
 }
 
-// Кварц HSE 25 МГц -> /25 = 1 МГц -> *192 = 192 МГц VCO
-// SYSCLK = 192 / 2 = 96 МГц; USB OTG FS = 192 / 4 = 48 МГц
 void configureClock25Mhz() {
     rcc()->APB1ENR |= RCC_APB1ENR_PWREN;
     (void)rcc()->APB1ENR;
@@ -302,6 +390,7 @@ void configureClock25Mhz() {
     while ((rcc()->CR & RCC_CR_HSERDY) == 0U) {
     }
 
+    // HSE 25 MHz / 25 * 192 = 192 MHz VCO -> /2 = 96 MHz SYSCLK, /4 = 48 MHz USB OTG FS
     rcc()->PLLCFGR = (25U << RCC_PLLCFGR_PLLM_Pos) |
                      (192U << RCC_PLLCFGR_PLLN_Pos) |
                      (0U << RCC_PLLCFGR_PLLP_Pos) |
@@ -343,11 +432,11 @@ void configureGpio() {
     gpioC()->OSPEEDR |=  (1U << (LED_PIN_NUM * 2U));
     gpioC()->PUPDR &= ~(3U << (LED_PIN_NUM * 2U));
 
-    // PA9 (VBUS): оставляем в режиме входа (00) без подтяжек (00), чтобы не мешал
+    // PA9 (VBUS): вход без подтяжек, чтобы не мешал
     gpioA()->MODER &= ~(3U << (9U * 2U));
     gpioA()->PUPDR &= ~(3U << (9U * 2U));
 
-    // PA11 (USB_DM) и PA12 (USB_DP) в режим AF10 (OTG_FS)
+    // PA11 (DM) и PA12 (DP) в AF10 (OTG_FS)
     for (uint32_t pin = 11U; pin <= 12U; ++pin) {
         gpioA()->MODER &= ~(3U << (pin * 2U));
         gpioA()->MODER |=  (2U << (pin * 2U));
@@ -361,44 +450,338 @@ void configureGpio() {
     }
 }
 
+void writeFifo(uint32_t epNum, const uint8_t* src, uint16_t len) {
+    const uint32_t words = (static_cast<uint32_t>(len) + 3U) / 4U;
+    for (uint32_t i = 0U; i < words; ++i) {
+        uint32_t word = 0U;
+        for (uint32_t b = 0U; b < 4U; ++b) {
+            const uint32_t idx = i * 4U + b;
+            if (idx < len) {
+                word |= (static_cast<uint32_t>(src[idx]) << (b * 8U));
+            }
+        }
+        otgFifo(epNum) = word;
+    }
+}
+
+void readFifoWords(uint8_t* dst, uint16_t len) {
+    const uint32_t words = (static_cast<uint32_t>(len) + 3U) / 4U;
+    uint32_t pos = 0U;
+    for (uint32_t i = 0U; i < words; ++i) {
+        const uint32_t word = otgReg(OTG_FIFO0_OFF);
+        for (uint32_t b = 0U; b < 4U; ++b) {
+            if (pos < len) {
+                dst[pos++] = static_cast<uint8_t>((word >> (b * 8U)) & 0xFFU);
+            }
+        }
+    }
+}
+
+void flushTxFifo(uint32_t num) {
+    otgReg(OTG_GRSTCTL_OFF) = GRSTCTL_TXFFLSH | (num << 6);
+    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_TXFFLSH) != 0U) {
+    }
+}
+
+void flushRxFifo() {
+    otgReg(OTG_GRSTCTL_OFF) = GRSTCTL_RXFFLSH;
+    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_RXFFLSH) != 0U) {
+    }
+}
+
+void armEp0OutSetup() {
+    otgReg(OTG_DOEPTSIZ0_OFF) = (3U << 29) | (1U << 19) | 24U;
+    otgReg(OTG_DOEPCTL0_OFF)  = DOEPCTL_EPENA | DOEPCTL_CNAK;
+}
+
+void armEp1Out64() {
+    otgReg(OTG_DOEPTSIZ1_OFF) = (1U << 19) | XFIRE_EP_SIZE;
+    otgReg(OTG_DOEPCTL1_OFF)  = DOEPCTL_USBAEP | DOEPCTL_EPTYP_INTR |
+                                 DOEPCTL_SD0PID | DOEPCTL_CNAK | DOEPCTL_EPENA | XFIRE_EP_SIZE;
+}
+
+void sendEp0In(const uint8_t* data, uint16_t len, uint16_t reqLen) {
+    const uint16_t total = (len < reqLen) ? len : reqLen;
+    if (total > sizeof(g_ep0Buf)) {
+        return;
+    }
+    if (total > 0U) {
+        memcpy(g_ep0Buf, data, total);
+    }
+    const uint32_t pktCnt = (total == 0U) ? 1U : ((total + 63U) / 64U);
+    otgReg(OTG_DIEPTSIZ0_OFF) = (pktCnt << 19) | total;
+    otgReg(OTG_DIEPCTL0_OFF)  = DIEPCTL_CNAK | DIEPCTL_EPENA;
+    if (total > 0U) {
+        writeFifo(0U, g_ep0Buf, total);
+    }
+}
+
+void sendEp0ZeroStatus() {
+    otgReg(OTG_DIEPTSIZ0_OFF) = (1U << 19) | 0U;
+    otgReg(OTG_DIEPCTL0_OFF)  = DIEPCTL_CNAK | DIEPCTL_EPENA;
+}
+
+const uint8_t* buildStringDesc(uint8_t index, uint16_t& outLen) {
+    if (index == 0U) {
+        outLen = sizeof(kLangDesc);
+        return kLangDesc;
+    }
+    const char* s = nullptr;
+    if (index == 1U || index == 2U) {
+        s = "XFire";
+    } else if (index == 3U) {
+        s = "XFIRE-F411-01";
+    } else {
+        return nullptr;
+    }
+
+    const size_t n = strlen(s);
+    const uint16_t descBytes = static_cast<uint16_t>(2U + 2U * n);
+    if (descBytes > sizeof(g_strBuf)) {
+        return nullptr;
+    }
+    g_strBuf[0] = static_cast<uint8_t>(descBytes);
+    g_strBuf[1] = 0x03U;
+    for (size_t i = 0U; i < n; ++i) {
+        g_strBuf[2U + i * 2U] = static_cast<uint8_t>(s[i]);
+        g_strBuf[3U + i * 2U] = 0x00U;
+    }
+    outLen = descBytes;
+    return g_strBuf;
+}
+
+void handleSetupPacket(const uint8_t setup[8]) {
+    const uint8_t  bmRequestType = setup[0];
+    const uint8_t  bRequest      = setup[1];
+    const uint16_t wValue        = static_cast<uint16_t>(setup[2]) | (static_cast<uint16_t>(setup[3]) << 8);
+    const uint16_t wIndex        = static_cast<uint16_t>(setup[4]) | (static_cast<uint16_t>(setup[5]) << 8);
+    const uint16_t wLength       = static_cast<uint16_t>(setup[6]) | (static_cast<uint16_t>(setup[7]) << 8);
+
+    (void)wIndex;
+
+    if (bRequest == 0x05U) { // SET_ADDRESS
+        g_pendingSetAddr = static_cast<uint8_t>(wValue & 0x7FU);
+        g_hasPendingAddr = true;
+        sendEp0ZeroStatus();
+        return;
+    }
+
+    if (bRequest == 0x06U) { // GET_DESCRIPTOR
+        const uint8_t descType  = static_cast<uint8_t>((wValue >> 8) & 0xFFU);
+        const uint8_t descIndex = static_cast<uint8_t>(wValue & 0xFFU);
+
+        if (descType == 0x01U) { // Device
+            sendEp0In(kDeviceDesc, sizeof(kDeviceDesc), wLength);
+            return;
+        }
+        if (descType == 0x02U) { // Configuration
+            sendEp0In(kConfigDesc, sizeof(kConfigDesc), wLength);
+            return;
+        }
+        if (descType == 0x03U) { // String
+            uint16_t slen = 0U;
+            const uint8_t* sptr = buildStringDesc(descIndex, slen);
+            if (sptr != nullptr) {
+                sendEp0In(sptr, slen, wLength);
+                return;
+            }
+        }
+        if (descType == 0x22U) { // HID Report Descriptor
+            sendEp0In(kXfireHidReportDesc, kHidReportDescLen, wLength);
+            return;
+        }
+    }
+
+    if (bRequest == 0x09U) { // SET_CONFIGURATION
+        g_usbConfigured = (wValue != 0U);
+        g_txBusy = false;
+        otgReg(OTG_DIEPCTL1_OFF) = DIEPCTL_USBAEP | DIEPCTL_EPTYP_INTR | DIEPCTL_SD0PID | DIEPCTL_SNAK | XFIRE_EP_SIZE;
+        armEp1Out64();
+        sendEp0ZeroStatus();
+        return;
+    }
+
+    if ((bmRequestType & 0x60U) == 0x20U && bRequest == 0x0AU) { // HID SET_IDLE
+        sendEp0ZeroStatus();
+        return;
+    }
+
+    sendEp0ZeroStatus();
+}
+
+void onUsbReset() {
+    g_usbConfigured = false;
+    g_hasPendingAddr = false;
+    g_txBusy = false;
+    g_hasNewRx = false;
+
+    flushTxFifo(16U);
+    flushRxFifo();
+
+    otgReg(OTG_DCFG_OFF) &= ~(0x7FU << 4);
+
+    // FIFO allocation (32-bit words): RX=128, TX0=32, TX1=32
+    otgReg(OTG_GRXFSIZ_OFF)  = 128U;
+    otgReg(OTG_DIEPTXF0_OFF) = (32U << 16) | 128U;
+    otgReg(OTG_DIEPTXF1_OFF) = (32U << 16) | 160U;
+
+    otgReg(OTG_DAINTMSK_OFF)  = (1U << 0) | (1U << 1) | (1U << 16) | (1U << 17);
+    otgReg(OTG_DOEPMSK_OFF)   = DOEPINT_XFRC | DOEPINT_STUP;
+    otgReg(OTG_DIEPMSK_OFF)   = DIEPINT_XFRC;
+
+    armEp0OutSetup();
+}
+
 void initXfireUsbHid() {
     rcc()->APB2ENR |= RCC_APB2ENR_SYSCFGEN;
     (void)rcc()->APB2ENR;
-    (void)syscfg()->MEMRMP;
-
     rcc()->AHB2ENR |= RCC_AHB2ENR_OTGFSEN;
     (void)rcc()->AHB2ENR;
 
-    enableOtgFsInterrupt();
-    tud_init(BOARD_TUD_RHPORT);
     ignoreVbusPa9();
+
+    otgReg(OTG_DCTL_OFF) |= DCTL_SDIS;
+    delayMs(10U);
+
+    otgReg(OTG_GRSTCTL_OFF) |= GRSTCTL_CSRST;
+    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_CSRST) != 0U) {
+    }
+    delayMs(5U);
+
+    otgReg(OTG_GUSBCFG_OFF) &= ~(GUSBCFG_TOCAL_MASK | (0xFU << 10));
+    otgReg(OTG_GUSBCFG_OFF) |= (GUSBCFG_PHYSEL | GUSBCFG_TRDT_16BIT | GUSBCFG_FDMOD);
+    delayMs(25U);
+
+    otgReg(OTG_DCFG_OFF) &= ~3U;
+    otgReg(OTG_DCFG_OFF) |= 3U;
+
+    ignoreVbusPa9();
+
+    otgReg(OTG_GINTMSK_OFF) = GINT_USBRST | GINT_ENUMDNE | GINT_RXFLVL |
+                              GINT_IEPINT | GINT_OEPINT | GINT_USBSUSP | GINT_WKUPIINT;
+    otgReg(OTG_GAHBCFG_OFF) |= (GAHBCFG_GINTMSK | GAHBCFG_TXFELVL);
+
+    nvic()->IP[OTG_FS_IRQ_NUM] = static_cast<uint8_t>(5U << 4);
+    nvic()->ISER[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
+
+    otgReg(OTG_DCTL_OFF) &= ~DCTL_SDIS;
 }
 
-void captureOutPacket(const uint8_t* data, uint16_t len) {
-    if (data == nullptr || len == 0U) {
+void sendXfireInPacket(const uint8_t pkt[XFIRE_EP_SIZE]) {
+    if (!g_usbConfigured || g_txBusy) {
         return;
     }
-    const size_t n = (len < XFIRE_EP_SIZE) ? static_cast<size_t>(len) : XFIRE_EP_SIZE;
-    memset(g_rxPacket, 0, XFIRE_EP_SIZE);
-    memcpy(g_rxPacket, data, n);
-    g_rxReady = true;
+    g_txBusy = true;
+    otgReg(OTG_DIEPTSIZ1_OFF) = (1U << 19) | XFIRE_EP_SIZE;
+    otgReg(OTG_DIEPCTL1_OFF)  = DIEPCTL_USBAEP | DIEPCTL_EPTYP_INTR |
+                                 DIEPCTL_CNAK | DIEPCTL_EPENA | XFIRE_EP_SIZE;
+    writeFifo(1U, pkt, XFIRE_EP_SIZE);
 }
 
-void prepareInPacket(const uint8_t* rxData, uint8_t* txData) {
-    memset(txData, 0, XFIRE_EP_SIZE);
-
-    txData[0] = static_cast<uint8_t>('X');
-    txData[1] = static_cast<uint8_t>('F');
-    txData[2] = static_cast<uint8_t>((g_txCounter >> 24) & 0xFFU);
-    txData[3] = static_cast<uint8_t>((g_txCounter >> 16) & 0xFFU);
-    txData[4] = static_cast<uint8_t>((g_txCounter >> 8) & 0xFFU);
-    txData[5] = static_cast<uint8_t>(g_txCounter & 0xFFU);
+void buildResponsePacket(const uint8_t inData[XFIRE_EP_SIZE], uint8_t outData[XFIRE_EP_SIZE]) {
+    memset(outData, 0, XFIRE_EP_SIZE);
+    outData[0] = static_cast<uint8_t>('X');
+    outData[1] = static_cast<uint8_t>('F');
+    outData[2] = static_cast<uint8_t>((g_pktCounter >> 24) & 0xFFU);
+    outData[3] = static_cast<uint8_t>((g_pktCounter >> 16) & 0xFFU);
+    outData[4] = static_cast<uint8_t>((g_pktCounter >> 8) & 0xFFU);
+    outData[5] = static_cast<uint8_t>(g_pktCounter & 0xFFU);
 
     for (size_t i = 6U; i < XFIRE_EP_SIZE; ++i) {
-        txData[i] = static_cast<uint8_t>(rxData[i] ^ 0xA5U);
+        outData[i] = static_cast<uint8_t>(inData[i] ^ 0xA5U);
+    }
+    ++g_pktCounter;
+}
+
+void pollUsbEventsUnlocked() {
+    ignoreVbusPa9();
+
+    const uint32_t gintsts = otgReg(OTG_GINTSTS_OFF);
+
+    if ((gintsts & GINT_USBRST) != 0U) {
+        otgReg(OTG_GINTSTS_OFF) = GINT_USBRST;
+        onUsbReset();
     }
 
-    ++g_txCounter;
+    if ((gintsts & GINT_ENUMDNE) != 0U) {
+        otgReg(OTG_GINTSTS_OFF) = GINT_ENUMDNE;
+        otgReg(OTG_DIEPCTL0_OFF) &= ~3U; // MPS = 64
+        armEp0OutSetup();
+    }
+
+    while ((otgReg(OTG_GINTSTS_OFF) & GINT_RXFLVL) != 0U) {
+        const uint32_t rxstsp = otgReg(OTG_GRXSTSP_OFF);
+        const uint32_t epnum  = rxstsp & 0xFU;
+        const uint16_t bcnt   = static_cast<uint16_t>((rxstsp >> 4) & 0x7FFU);
+        const uint32_t pktsts = (rxstsp >> 17) & 0xFU;
+
+        if (pktsts == 0x6U && epnum == 0U && bcnt == 8U) {
+            uint8_t setupBuf[8] = {0};
+            readFifoWords(setupBuf, 8U);
+            handleSetupPacket(setupBuf);
+        } else if (pktsts == 0x2U && bcnt > 0U) {
+            if (epnum == 1U) {
+                const uint16_t n = (bcnt < XFIRE_EP_SIZE) ? bcnt : XFIRE_EP_SIZE;
+                memset(g_rxBuf, 0, XFIRE_EP_SIZE);
+                readFifoWords(g_rxBuf, n);
+                g_hasNewRx = true;
+            } else {
+                uint8_t dummy[64];
+                readFifoWords(dummy, (bcnt < sizeof(dummy)) ? bcnt : sizeof(dummy));
+            }
+        }
+    }
+
+    if ((gintsts & GINT_IEPINT) != 0U) {
+        const uint32_t daint = otgReg(OTG_DAINT_OFF);
+        if ((daint & (1U << 0)) != 0U) {
+            const uint32_t ep0int = otgReg(OTG_DIEPINT0_OFF);
+            otgReg(OTG_DIEPINT0_OFF) = ep0int;
+            if ((ep0int & DIEPINT_XFRC) != 0U) {
+                if (g_hasPendingAddr) {
+                    g_hasPendingAddr = false;
+                    otgReg(OTG_DCFG_OFF) &= ~(0x7FU << 4);
+                    otgReg(OTG_DCFG_OFF) |= (static_cast<uint32_t>(g_pendingSetAddr) << 4);
+                }
+                armEp0OutSetup();
+            }
+        }
+        if ((daint & (1U << 1)) != 0U) {
+            const uint32_t ep1int = otgReg(OTG_DIEPINT1_OFF);
+            otgReg(OTG_DIEPINT1_OFF) = ep1int;
+            if ((ep1int & DIEPINT_XFRC) != 0U) {
+                g_txBusy = false;
+            }
+        }
+    }
+
+    if ((gintsts & GINT_OEPINT) != 0U) {
+        const uint32_t daint = otgReg(OTG_DAINT_OFF);
+        if ((daint & (1U << 16)) != 0U) {
+            const uint32_t doep0 = otgReg(OTG_DOEPINT0_OFF);
+            otgReg(OTG_DOEPINT0_OFF) = doep0;
+            if ((doep0 & DOEPINT_STUP) != 0U) {
+                armEp0OutSetup();
+            }
+        }
+        if ((daint & (1U << 17)) != 0U) {
+            const uint32_t doep1 = otgReg(OTG_DOEPINT1_OFF);
+            otgReg(OTG_DOEPINT1_OFF) = doep1;
+            if ((doep1 & DOEPINT_XFRC) != 0U) {
+                armEp1Out64();
+            }
+        }
+    }
+
+    if ((gintsts & (GINT_USBSUSP | GINT_WKUPIINT)) != 0U) {
+        otgReg(OTG_GINTSTS_OFF) = (gintsts & (GINT_USBSUSP | GINT_WKUPIINT));
+    }
+}
+
+void pollUsbEvents() {
+    const uint32_t primask = enterCritical();
+    pollUsbEventsUnlocked();
+    exitCritical(primask);
 }
 
 } // namespace
@@ -408,88 +791,7 @@ extern "C" void SysTick_Handler(void) {
 }
 
 extern "C" void OTG_FS_IRQHandler(void) {
-    tud_int_handler(BOARD_TUD_RHPORT);
-}
-
-extern "C" uint8_t const* tud_descriptor_device_cb(void) {
-    return reinterpret_cast<uint8_t const*>(&kXfireDeviceDesc);
-}
-
-extern "C" uint8_t const* tud_descriptor_configuration_cb(uint8_t index) {
-    (void)index;
-    return kXfireConfigDesc;
-}
-
-extern "C" uint8_t const* tud_descriptor_hid_report_desc_cb(uint8_t instance) {
-    (void)instance;
-    return kXfireHidReportDesc;
-}
-
-extern "C" uint16_t const* tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
-    (void)langid;
-
-    if (index == STRID_LANGID) {
-        g_strDescBuf[0] = static_cast<uint16_t>((TUSB_DESC_STRING << 8U) | 4U);
-        g_strDescBuf[1] = 0x0409U;
-        return g_strDescBuf;
-    }
-
-    const char* text = nullptr;
-    switch (index) {
-        case STRID_MANUFACTURER:
-            text = kXfireManufacturer;
-            break;
-        case STRID_PRODUCT:
-            text = kXfireProduct;
-            break;
-        case STRID_SERIAL:
-            text = kXfireSerial;
-            break;
-        default:
-            return nullptr;
-    }
-
-    size_t len = strlen(text);
-    if (len > 62U) {
-        len = 62U;
-    }
-
-    g_strDescBuf[0] = static_cast<uint16_t>((TUSB_DESC_STRING << 8U) | (2U * len + 2U));
-    for (size_t i = 0U; i < len; ++i) {
-        g_strDescBuf[1U + i] = static_cast<uint8_t>(text[i]);
-    }
-    return g_strDescBuf;
-}
-
-extern "C" void tud_hid_report_received_cb(uint8_t instance, uint8_t report_id,
-                                           uint8_t const* buffer, uint16_t bufsize) {
-    (void)instance;
-    (void)report_id;
-    captureOutPacket(buffer, bufsize);
-}
-
-extern "C" void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
-                                      hid_report_type_t report_type,
-                                      uint8_t const* buffer, uint16_t bufsize) {
-    (void)instance;
-    (void)report_id;
-    (void)report_type;
-    captureOutPacket(buffer, bufsize);
-}
-
-extern "C" uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
-                                          hid_report_type_t report_type,
-                                          uint8_t* buffer, uint16_t reqlen) {
-    (void)instance;
-    (void)report_id;
-    (void)report_type;
-
-    if (buffer == nullptr || reqlen == 0U) {
-        return 0U;
-    }
-    const size_t n = (reqlen < XFIRE_EP_SIZE) ? static_cast<size_t>(reqlen) : XFIRE_EP_SIZE;
-    memcpy(buffer, g_txPacket, n);
-    return static_cast<uint16_t>(n);
+    pollUsbEventsUnlocked();
 }
 
 int main(void) {
@@ -505,32 +807,28 @@ int main(void) {
     ledOff();
     delayMs(1000U);
 
-    // 3. Инициализация HID ("XFire") без зависимости от PA9 (VBUS)
+    // 3. Инициализация USB HID ("XFire")
     initXfireUsbHid();
 
     while (true) {
-        tud_task();
-        ignoreVbusPa9();
+        pollUsbEvents();
 
         // 4. Если телефон/хост определил и смонтировал устройство — снова загорается светодиод
-        if (tud_mounted()) {
+        if (g_usbConfigured) {
             ledOn();
         } else {
             ledOff();
         }
 
-        if (g_rxReady) {
+        if (g_hasNewRx) {
             const uint32_t primask = enterCritical();
-            uint8_t rxCopy[XFIRE_EP_SIZE];
-            memcpy(rxCopy, g_rxPacket, XFIRE_EP_SIZE);
-            g_rxReady = false;
+            uint8_t localRx[XFIRE_EP_SIZE];
+            memcpy(localRx, g_rxBuf, XFIRE_EP_SIZE);
+            g_hasNewRx = false;
             exitCritical(primask);
 
-            prepareInPacket(rxCopy, g_txPacket);
-
-            if (tud_hid_ready()) {
-                tud_hid_report(0U, g_txPacket, XFIRE_EP_SIZE);
-            }
+            buildResponsePacket(localRx, g_txBuf);
+            sendXfireInPacket(g_txBuf);
         }
     }
 }
