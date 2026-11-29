@@ -351,6 +351,13 @@ volatile bool     g_usbConfigured = false;
 volatile bool     g_hasNewRx = false;
 volatile bool     g_txBusy = false;
 
+// Этапы диагностики:
+// 1 = старт main, SysTick и GPIO готовы
+// 2 = initXfireUsbHid завершен
+// 3 = получен USB Reset
+// 4 = прочитаны слова из RXFLVL
+// 5 = вызван handleSetupPacket для SETUP-пакета
+// 6 = выполнен SET_CONFIGURATION или обмен по EP1
 volatile uint8_t  g_stage = 1U;
 
 uint8_t  g_blinkTarget = 1U;
@@ -474,6 +481,14 @@ void configureClockSafe() {
         nopDelay();
     }
 
+    rcc()->CR &= ~RCC_CR_PLLON;
+    for (uint32_t wait = 0U; wait < 100000U; ++wait) {
+        if ((rcc()->CR & RCC_CR_PLLRDY) == 0U) {
+            break;
+        }
+        nopDelay();
+    }
+
     if (useHse) {
         const uint32_t pllm = (HSE_CRYSTAL_MHZ == 8U) ? 8U : 25U;
         rcc()->PLLCFGR = (pllm << RCC_PLLCFGR_PLLM_Pos) |
@@ -488,19 +503,31 @@ void configureClockSafe() {
                          (4U << RCC_PLLCFGR_PLLQ_Pos);
     }
 
-    rcc()->CR |= RCC_CR_PLLON;
-    while ((rcc()->CR & RCC_CR_PLLRDY) == 0U) {
-        nopDelay();
-    }
-
     flash()->ACR = FLASH_ACR_ICEN | FLASH_ACR_DCEN | FLASH_ACR_PRFTEN | FLASH_ACR_LATENCY_3WS;
 
     rcc()->CFGR &= ~(RCC_CFGR_HPRE_MASK | RCC_CFGR_PPRE1_MASK | RCC_CFGR_PPRE2_MASK);
     rcc()->CFGR |= (RCC_CFGR_HPRE_DIV1 | RCC_CFGR_PPRE1_DIV2 | RCC_CFGR_PPRE2_DIV1);
 
+    rcc()->CR |= RCC_CR_PLLON;
+    bool pllLocked = false;
+    for (uint32_t wait = 0U; wait < 300000U; ++wait) {
+        if ((rcc()->CR & RCC_CR_PLLRDY) != 0U) {
+            pllLocked = true;
+            break;
+        }
+        nopDelay();
+    }
+
+    if (!pllLocked) {
+        return;
+    }
+
     rcc()->CFGR &= ~RCC_CFGR_SW_MASK;
     rcc()->CFGR |= RCC_CFGR_SW_PLL;
-    while ((rcc()->CFGR & RCC_CFGR_SWS_MASK) != RCC_CFGR_SWS_PLL) {
+    for (uint32_t wait = 0U; wait < 300000U; ++wait) {
+        if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) == RCC_CFGR_SWS_PLL) {
+            break;
+        }
         nopDelay();
     }
 }
@@ -660,8 +687,8 @@ void handleSetupPacket(const uint8_t setup[8]) {
 
     (void)wIndex;
 
-    if (g_stage < 4U) {
-        g_stage = 4U;
+    if (g_stage < 5U) {
+        g_stage = 5U;
     }
 
     if (bRequest == 0x05U) {
@@ -701,9 +728,9 @@ void handleSetupPacket(const uint8_t setup[8]) {
         g_usbConfigured = (wValue != 0U);
         g_txBusy = false;
         if (g_usbConfigured) {
-            g_stage = (g_pktCounter > 0U) ? 6U : 5U;
+            g_stage = (g_pktCounter > 0U) ? 6U : 6U;
         } else {
-            g_stage = 4U;
+            g_stage = 5U;
         }
         otgReg(OTG_DIEPCTL1_OFF) = DIEPCTL_USBAEP | DIEPCTL_EPTYP_INTR | DIEPCTL_SD0PID | DIEPCTL_SNAK | XFIRE_EP_SIZE;
         armEp1Out64(true);
@@ -752,7 +779,6 @@ void onUsbReset() {
 }
 
 void initXfireUsbHid() {
-    // Прерывание OTG_FS отключаем в NVIC — работаем через безопасный pollUsbEvents()
     nvic()->ICER[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
 
     rcc()->APB2ENR |= RCC_APB2ENR_SYSCFGEN;
@@ -835,6 +861,9 @@ void pollUsbEventsUnlocked() {
     uint32_t rxGuard = 0U;
     while ((otgReg(OTG_GINTSTS_OFF) & GINT_RXFLVL) != 0U && rxGuard < 32U) {
         ++rxGuard;
+        if (g_stage < 4U) {
+            g_stage = 4U;
+        }
         const uint32_t rxstsp = otgReg(OTG_GRXSTSP_OFF);
         const uint32_t epnum  = rxstsp & 0xFU;
         const uint16_t bcnt   = static_cast<uint16_t>((rxstsp >> 4) & 0x7FFU);
@@ -915,8 +944,18 @@ void pollUsbEvents() {
 } // namespace
 
 extern "C" void Default_Handler(void) {
+    rcc()->AHB1ENR |= RCC_AHB1ENR_GPIOCEN;
+    gpioC()->MODER &= ~(3U << (LED_PIN_NUM * 2U));
+    gpioC()->MODER |=  (1U << (LED_PIN_NUM * 2U));
     while (true) {
-        nopDelay();
+        ledOn();
+        for (volatile uint32_t i = 0U; i < 600000U; ++i) {
+            nopDelay();
+        }
+        ledOff();
+        for (volatile uint32_t i = 0U; i < 600000U; ++i) {
+            nopDelay();
+        }
     }
 }
 
@@ -967,7 +1006,6 @@ extern "C" void SysTick_Handler(void) {
 }
 
 extern "C" void OTG_FS_IRQHandler(void) {
-    // Прерывание OTG_FS не используется в NVIC; события читаются в pollUsbEvents()
 }
 
 using IsrHandlerFn = void (*)(void);
