@@ -29,7 +29,7 @@ int main(void);
 
 namespace {
 
-// Частота внешнего кварца: 25U (Black Pill) или 8U
+// Зафиксировано 25 МГц для кварца HSE
 constexpr uint32_t HSE_CRYSTAL_MHZ    = 25U;
 
 constexpr uint32_t PERIPH_BASE_ADDR   = 0x40000000UL;
@@ -226,8 +226,10 @@ constexpr uint32_t RCC_PLLCFGR_PLLP_Pos   = 16U;
 constexpr uint32_t RCC_PLLCFGR_PLLQ_Pos   = 24U;
 
 constexpr uint32_t RCC_CFGR_SW_MASK       = (3U << 0);
+constexpr uint32_t RCC_CFGR_SW_HSI        = (0U << 0);
 constexpr uint32_t RCC_CFGR_SW_PLL        = (2U << 0);
 constexpr uint32_t RCC_CFGR_SWS_MASK      = (3U << 2);
+constexpr uint32_t RCC_CFGR_SWS_HSI       = (0U << 2);
 constexpr uint32_t RCC_CFGR_SWS_PLL       = (2U << 2);
 constexpr uint32_t RCC_CFGR_HPRE_MASK     = (0xFU << 4);
 constexpr uint32_t RCC_CFGR_HPRE_DIV1     = (0U << 4);
@@ -356,11 +358,13 @@ volatile bool     g_txBusy = false;
 
 // 1 = старт main
 // 2 = initXfireUsbHid завершен
-// 3 = получен USB Reset
-// 4 = после USBRST пришло событие ENUMDNE / IEPINT / OEPINT / RXFLVL
+// 3 = получен 1-й USB Reset
+// 4 = после USBRST поднят ENUMDNE (bit 13) или OEPINT (bit 19) или RXFLVL
 // 5 = вызван handleSetupPacket для SETUP-пакета
 // 6 = выполнен SET_CONFIGURATION или обмен по EP1
+// 7 = получено >= 2 USB Reset (повторный сброс шины)
 volatile uint8_t  g_stage = 1U;
+volatile uint32_t g_resetCount = 0U;
 
 uint8_t  g_blinkTarget = 1U;
 uint8_t  g_blinkCount  = 0U;
@@ -439,18 +443,17 @@ void updateStageBlinkNonBlocking(uint32_t nowMs) {
         return;
     }
 
+    if (g_blinkCount >= g_blinkTarget) {
+        g_blinkPause = true;
+        g_blinkMarkMs = nowMs;
+        return;
+    }
+
     if (!g_blinkLedOn) {
-        if (g_blinkCount < g_blinkTarget) {
-            if ((nowMs - g_blinkMarkMs) >= STEP_INTERVAL_MS) {
-                ledOn();
-                g_blinkLedOn = true;
-                g_blinkMarkMs = nowMs;
-            }
-        } else {
-            if ((nowMs - g_blinkMarkMs) >= STEP_INTERVAL_MS) {
-                g_blinkPause = true;
-                g_blinkMarkMs = nowMs;
-            }
+        if ((nowMs - g_blinkMarkMs) >= STEP_INTERVAL_MS) {
+            ledOn();
+            g_blinkLedOn = true;
+            g_blinkMarkMs = nowMs;
         }
     } else {
         if ((nowMs - g_blinkMarkMs) >= STEP_INTERVAL_MS) {
@@ -473,19 +476,31 @@ void configureClockSafe() {
     (void)rcc()->APB1ENR;
     pwr()->CR |= PWR_CR_VOS_SCALE1;
 
-    bool useHse = false;
-    rcc()->CR |= RCC_CR_HSEON;
-    for (uint32_t wait = 0U; wait < 200000U; ++wait) {
-        if ((rcc()->CR & RCC_CR_HSERDY) != 0U) {
-            useHse = true;
-            break;
+    // Безопасный возврат на HSI перед отключением PLL после перезагрузки из DFU
+    if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) != RCC_CFGR_SWS_HSI) {
+        rcc()->CFGR &= ~RCC_CFGR_SW_MASK;
+        rcc()->CFGR |= RCC_CFGR_SW_HSI;
+        for (uint32_t wait = 0U; wait < 200000U; ++wait) {
+            if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) == RCC_CFGR_SWS_HSI) {
+                break;
+            }
+            nopDelay();
         }
-        nopDelay();
     }
 
     rcc()->CR &= ~RCC_CR_PLLON;
     for (uint32_t wait = 0U; wait < 100000U; ++wait) {
         if ((rcc()->CR & RCC_CR_PLLRDY) == 0U) {
+            break;
+        }
+        nopDelay();
+    }
+
+    bool useHse = false;
+    rcc()->CR |= RCC_CR_HSEON;
+    for (uint32_t wait = 0U; wait < 200000U; ++wait) {
+        if ((rcc()->CR & RCC_CR_HSERDY) != 0U) {
+            useHse = true;
             break;
         }
         nopDelay();
@@ -732,11 +747,7 @@ void handleSetupPacket(const uint8_t setup[8]) {
     if (bRequest == 0x09U) {
         g_usbConfigured = (wValue != 0U);
         g_txBusy = false;
-        if (g_usbConfigured) {
-            g_stage = 6U;
-        } else {
-            g_stage = 5U;
-        }
+        g_stage = g_usbConfigured ? 6U : 5U;
         otgReg(OTG_DIEPCTL1_OFF) = DIEPCTL_USBAEP | DIEPCTL_EPTYP_INTR | DIEPCTL_SD0PID | DIEPCTL_SNAK | XFIRE_EP_SIZE;
         armEp1Out64(true);
         sendEp0ZeroStatus();
@@ -757,7 +768,9 @@ void onUsbReset() {
     g_hasPendingAddr = false;
     g_txBusy = false;
     g_hasNewRx = false;
-    g_stage = 3U;
+
+    ++g_resetCount;
+    g_stage = (g_resetCount >= 2U) ? 7U : 3U;
 
     otgReg(OTG_GUSBCFG_OFF) |= (GUSBCFG_PHYSEL | GUSBCFG_FDMOD);
 
@@ -769,7 +782,7 @@ void onUsbReset() {
     otgReg(OTG_DOEPINT0_OFF) = 0xFFU;
     otgReg(OTG_DOEPINT1_OFF) = 0xFFU;
 
-    otgReg(OTG_DCFG_OFF) &= ~(0x7FU << 4);
+    otgReg(OTG_DCFG_OFF) = (otgReg(OTG_DCFG_OFF) & ~((0x7FU << 4) | 3U)) | 3U;
     otgReg(OTG_DIEPCTL0_OFF) &= ~3U;
 
     otgReg(OTG_GRXFSIZ_OFF)  = 128U;
