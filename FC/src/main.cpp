@@ -1,6 +1,32 @@
 #include <stdint.h>
 #include <string.h>
 
+extern "C" {
+    extern uint32_t _estack;
+    extern uint32_t _sidata;
+    extern uint32_t _sdata;
+    extern uint32_t _edata;
+    extern uint32_t _sbss;
+    extern uint32_t _ebss;
+
+    void Reset_Handler(void);
+    void SystemInit(void);
+    void Default_Handler(void);
+
+    void NMI_Handler(void)        __attribute__((weak, alias("Default_Handler")));
+    void HardFault_Handler(void)  __attribute__((weak, alias("Default_Handler")));
+    void MemManage_Handler(void)  __attribute__((weak, alias("Default_Handler")));
+    void BusFault_Handler(void)   __attribute__((weak, alias("Default_Handler")));
+    void UsageFault_Handler(void) __attribute__((weak, alias("Default_Handler")));
+    void SVC_Handler(void)        __attribute__((weak, alias("Default_Handler")));
+    void DebugMon_Handler(void)   __attribute__((weak, alias("Default_Handler")));
+    void PendSV_Handler(void)     __attribute__((weak, alias("Default_Handler")));
+    void SysTick_Handler(void);
+    void OTG_FS_IRQHandler(void);
+}
+
+int main(void);
+
 namespace {
 
 // --- Базовые адреса периферии STM32F411CEU6 (RM0383) ---
@@ -794,12 +820,50 @@ void pollUsbEvents() {
 
 } // namespace
 
+extern "C" void Default_Handler(void) {
+    while (true) {
+        nopDelay();
+    }
+}
+
+extern "C" __attribute__((naked, noreturn)) void Reset_Handler(void) {
+    __asm volatile(
+        ".syntax unified\n"
+        ".thumb\n"
+        "ldr sp, =_estack\n"
+        "ldr r0, =_sdata\n"
+        "ldr r1, =_edata\n"
+        "ldr r2, =_sidata\n"
+        "1:\n"
+        "cmp r0, r1\n"
+        "bcs 2f\n"
+        "ldr r3, [r2], #4\n"
+        "str r3, [r0], #4\n"
+        "b 1b\n"
+        "2:\n"
+        "ldr r0, =_sbss\n"
+        "ldr r1, =_ebss\n"
+        "movs r2, #0\n"
+        "3:\n"
+        "cmp r0, r1\n"
+        "bcs 4f\n"
+        "str r2, [r0], #4\n"
+        "b 3b\n"
+        "4:\n"
+        "bl SystemInit\n"
+        "bl main\n"
+        "5:\n"
+        "b 5b\n"
+    );
+}
+
 extern "C" void SystemInit(void) {
-    // Включаем FPU (CP10 и CP11) до выполнения C++/FP-кода
     volatile uint32_t* const cpacr = reinterpret_cast<volatile uint32_t*>(0xE000ED88UL);
     *cpacr |= ((3U << (10U * 2U)) | (3U << (11U * 2U)));
     __asm volatile("dsb");
     __asm volatile("isb");
+
+    configureClock25Mhz();
 }
 
 extern "C" void SysTick_Handler(void) {
@@ -810,8 +874,51 @@ extern "C" void OTG_FS_IRQHandler(void) {
     pollUsbEventsUnlocked();
 }
 
+using IsrHandlerFn = void (*)(void);
+
+// Таблица векторов STM32F411xE (CMSIS / ST): индексы 0..15 ядро, 16..101 => IRQ 0..85
+extern "C" __attribute__((section(".isr_vector"), aligned(4), used))
+const IsrHandlerFn g_vectorTable[] = {
+    reinterpret_cast<IsrHandlerFn>(&_estack), // idx   0: Initial SP
+    Reset_Handler,                              // idx   1: Reset
+    NMI_Handler,                                // idx   2: NMI
+    HardFault_Handler,                          // idx   3: HardFault
+    MemManage_Handler,                          // idx   4: MemManage
+    BusFault_Handler,                           // idx   5: BusFault
+    UsageFault_Handler,                         // idx   6: UsageFault
+    nullptr, nullptr, nullptr, nullptr,         // idx   7..10: Reserved
+    SVC_Handler,                                // idx  11: SVCall
+    DebugMon_Handler,                           // idx  12: DebugMonitor
+    nullptr,                                    // idx  13: Reserved
+    PendSV_Handler,                             // idx  14: PendSV
+    SysTick_Handler,                            // idx  15: SysTick
+    // External interrupts IRQ 0..85 (table index 16..101)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ  0..3   (idx 16..19)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ  4..7   (idx 20..23)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ  8..11  (idx 24..27)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 12..15  (idx 28..31)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 16..19  (idx 32..35)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 20..23  (idx 36..39)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 24..27  (idx 40..43)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 28..31  (idx 44..47)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 32..35  (idx 48..51)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 36..39  (idx 52..55)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 40..43  (idx 56..59)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 44..47  (idx 60..63)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 48..51  (idx 64..67)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 52..55  (idx 68..71)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 56..59  (idx 72..75)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 60..63  (idx 76..79)
+    Default_Handler, Default_Handler, Default_Handler,
+    OTG_FS_IRQHandler,                                                // IRQ 67 OTG_FS (idx 83)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 68..71  (idx 84..87)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 72..75  (idx 88..91)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 76..79  (idx 92..95)
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler, // IRQ 80..83  (idx 96..99)
+    Default_Handler, Default_Handler                                  // IRQ 84..85  (idx 100..101)
+};
+
 int main(void) {
-    configureClock25Mhz();
     configureSysTick96Mhz();
     configureGpio();
 
