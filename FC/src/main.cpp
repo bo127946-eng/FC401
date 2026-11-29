@@ -494,10 +494,14 @@ void armEp0OutSetup() {
     otgReg(OTG_DOEPCTL0_OFF)  = DOEPCTL_EPENA | DOEPCTL_CNAK;
 }
 
-void armEp1Out64() {
+void armEp1Out64(bool forceData0) {
     otgReg(OTG_DOEPTSIZ1_OFF) = (1U << 19) | XFIRE_EP_SIZE;
-    otgReg(OTG_DOEPCTL1_OFF)  = DOEPCTL_USBAEP | DOEPCTL_EPTYP_INTR |
-                                 DOEPCTL_SD0PID | DOEPCTL_CNAK | DOEPCTL_EPENA | XFIRE_EP_SIZE;
+    uint32_t ctl = DOEPCTL_USBAEP | DOEPCTL_EPTYP_INTR |
+                   DOEPCTL_CNAK | DOEPCTL_EPENA | XFIRE_EP_SIZE;
+    if (forceData0) {
+        ctl |= DOEPCTL_SD0PID;
+    }
+    otgReg(OTG_DOEPCTL1_OFF) = ctl;
 }
 
 void sendEp0In(const uint8_t* data, uint16_t len, uint16_t reqLen) {
@@ -596,7 +600,7 @@ void handleSetupPacket(const uint8_t setup[8]) {
         g_usbConfigured = (wValue != 0U);
         g_txBusy = false;
         otgReg(OTG_DIEPCTL1_OFF) = DIEPCTL_USBAEP | DIEPCTL_EPTYP_INTR | DIEPCTL_SD0PID | DIEPCTL_SNAK | XFIRE_EP_SIZE;
-        armEp1Out64();
+        armEp1Out64(true);
         sendEp0ZeroStatus();
         return;
     }
@@ -696,13 +700,14 @@ void buildResponsePacket(const uint8_t inData[XFIRE_EP_SIZE], uint8_t outData[XF
 void pollUsbEventsUnlocked() {
     ignoreVbusPa9();
 
-    const uint32_t gintsts = otgReg(OTG_GINTSTS_OFF);
+    uint32_t gintsts = otgReg(OTG_GINTSTS_OFF);
 
     if ((gintsts & GINT_USBRST) != 0U) {
         otgReg(OTG_GINTSTS_OFF) = GINT_USBRST;
         onUsbReset();
     }
 
+    gintsts = otgReg(OTG_GINTSTS_OFF);
     if ((gintsts & GINT_ENUMDNE) != 0U) {
         otgReg(OTG_GINTSTS_OFF) = GINT_ENUMDNE;
         otgReg(OTG_DIEPCTL0_OFF) &= ~3U; // MPS = 64
@@ -732,6 +737,7 @@ void pollUsbEventsUnlocked() {
         }
     }
 
+    gintsts = otgReg(OTG_GINTSTS_OFF);
     if ((gintsts & GINT_IEPINT) != 0U) {
         const uint32_t daint = otgReg(OTG_DAINT_OFF);
         if ((daint & (1U << 0)) != 0U) {
@@ -755,6 +761,7 @@ void pollUsbEventsUnlocked() {
         }
     }
 
+    gintsts = otgReg(OTG_GINTSTS_OFF);
     if ((gintsts & GINT_OEPINT) != 0U) {
         const uint32_t daint = otgReg(OTG_DAINT_OFF);
         if ((daint & (1U << 16)) != 0U) {
@@ -768,11 +775,12 @@ void pollUsbEventsUnlocked() {
             const uint32_t doep1 = otgReg(OTG_DOEPINT1_OFF);
             otgReg(OTG_DOEPINT1_OFF) = doep1;
             if ((doep1 & DOEPINT_XFRC) != 0U) {
-                armEp1Out64();
+                armEp1Out64(false);
             }
         }
     }
 
+    gintsts = otgReg(OTG_GINTSTS_OFF);
     if ((gintsts & (GINT_USBSUSP | GINT_WKUPIINT)) != 0U) {
         otgReg(OTG_GINTSTS_OFF) = (gintsts & (GINT_USBSUSP | GINT_WKUPIINT));
     }
@@ -785,6 +793,14 @@ void pollUsbEvents() {
 }
 
 } // namespace
+
+extern "C" void SystemInit(void) {
+    // Включаем FPU (CP10 и CP11) до выполнения C++/FP-кода
+    volatile uint32_t* const cpacr = reinterpret_cast<volatile uint32_t*>(0xE000ED88UL);
+    *cpacr |= ((3U << (10U * 2U)) | (3U << (11U * 2U)));
+    __asm volatile("dsb");
+    __asm volatile("isb");
+}
 
 extern "C" void SysTick_Handler(void) {
     ++g_tickMs;
