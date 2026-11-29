@@ -257,6 +257,11 @@ constexpr uint16_t XFIRE_PID     = 0xAF11U;
 constexpr uint32_t LED_PIN_NUM   = 13U;
 constexpr uint32_t LED_PIN_MASK  = (1U << LED_PIN_NUM);
 
+// Шаг индикации: ровно 500 мс (0.5 сек)
+constexpr uint32_t STEP_INTERVAL_MS = 500U;
+// Пауза между повторами пачки импульсов: 1500 мс (1.5 сек)
+constexpr uint32_t SERIES_PAUSE_MS  = 1500U;
+
 constexpr uint8_t kXfireHidReportDesc[] = {
     0x06, 0x00, 0xFF,
     0x09, 0x01,
@@ -348,6 +353,20 @@ volatile bool     g_usbConfigured = false;
 volatile bool     g_hasNewRx = false;
 volatile bool     g_txBusy = false;
 
+// Текущий этап (1..5):
+// 1 = main/GPIO/SysTick запущен
+// 2 = initXfireUsbHid завершен (ожидание подключения/конфигурации)
+// 3 = получен USB Reset от хоста
+// 4 = SET_CONFIGURATION выполнен (XFire смонтирован)
+// 5 = принят пакет по EP1 OUT и отправлен ответ по EP1 IN
+volatile uint8_t  g_stage = 1U;
+
+uint8_t  g_blinkTarget = 1U;
+uint8_t  g_blinkCount  = 0U;
+bool     g_blinkLedOn  = false;
+bool     g_blinkPause  = false;
+uint32_t g_blinkMarkMs = 0U;
+
 uint8_t  g_rxBuf[XFIRE_EP_SIZE] = {0};
 uint8_t  g_txBuf[XFIRE_EP_SIZE] = {0};
 uint8_t  g_ep0Buf[64] = {0};
@@ -384,10 +403,65 @@ uint32_t getTickMs() {
     return g_tickMs;
 }
 
+// Задержка только до запуска основного цикла
 void delayMs(uint32_t ms) {
     const uint32_t start = getTickMs();
     while ((getTickMs() - start) < ms) {
         nopDelay();
+    }
+}
+
+// Стартовая индикация этапа: каждый шаг >= 500 мс
+void indicateStageBlocking(uint8_t pulses) {
+    for (uint8_t i = 0U; i < pulses; ++i) {
+        ledOn();
+        delayMs(STEP_INTERVAL_MS);
+        ledOff();
+        delayMs(STEP_INTERVAL_MS);
+    }
+    delayMs(STEP_INTERVAL_MS);
+}
+
+// Неблокирующая индикация этапа в while(true): интервал >= 500 мс,
+// не тормозит pollUsbEvents() и пакетный обмен
+void updateStageBlinkNonBlocking(uint32_t nowMs) {
+    const uint8_t curStage = g_stage;
+    if (curStage != g_blinkTarget && !g_blinkLedOn && g_blinkCount == 0U) {
+        g_blinkTarget = curStage;
+        g_blinkPause = false;
+        g_blinkMarkMs = nowMs;
+    }
+
+    if (g_blinkPause) {
+        if ((nowMs - g_blinkMarkMs) >= SERIES_PAUSE_MS) {
+            g_blinkPause = false;
+            g_blinkCount = 0U;
+            g_blinkTarget = g_stage;
+            g_blinkMarkMs = nowMs;
+        }
+        return;
+    }
+
+    if (!g_blinkLedOn) {
+        if (g_blinkCount < g_blinkTarget) {
+            if ((nowMs - g_blinkMarkMs) >= STEP_INTERVAL_MS) {
+                ledOn();
+                g_blinkLedOn = true;
+                g_blinkMarkMs = nowMs;
+            }
+        } else {
+            if ((nowMs - g_blinkMarkMs) >= STEP_INTERVAL_MS) {
+                g_blinkPause = true;
+                g_blinkMarkMs = nowMs;
+            }
+        }
+    } else {
+        if ((nowMs - g_blinkMarkMs) >= STEP_INTERVAL_MS) {
+            ledOff();
+            g_blinkLedOn = false;
+            ++g_blinkCount;
+            g_blinkMarkMs = nowMs;
+        }
     }
 }
 
@@ -397,23 +471,39 @@ void ignoreVbusPa9() {
     otgReg(OTG_GCCFG_OFF)  &= ~GCCFG_VBDEN;
 }
 
-void configureClock25Mhz() {
+// Тактирование: HSE 25 MHz -> 96 MHz SYSCLK / 48 MHz USB с автоматическим
+// резервным переходом на HSI 16 MHz -> 96 MHz SYSCLK / 48 MHz USB
+void configureClockSafe() {
     rcc()->APB1ENR |= RCC_APB1ENR_PWREN;
     (void)rcc()->APB1ENR;
     pwr()->CR |= PWR_CR_VOS_SCALE1;
 
+    bool useHse = false;
     rcc()->CR |= RCC_CR_HSEON;
-    while ((rcc()->CR & RCC_CR_HSERDY) == 0U) {
+    for (uint32_t wait = 0U; wait < 200000U; ++wait) {
+        if ((rcc()->CR & RCC_CR_HSERDY) != 0U) {
+            useHse = true;
+            break;
+        }
+        nopDelay();
     }
 
-    rcc()->PLLCFGR = (25U << RCC_PLLCFGR_PLLM_Pos) |
-                     (192U << RCC_PLLCFGR_PLLN_Pos) |
-                     (0U << RCC_PLLCFGR_PLLP_Pos) |
-                     RCC_PLLCFGR_PLLSRC_HSE |
-                     (4U << RCC_PLLCFGR_PLLQ_Pos);
+    if (useHse) {
+        rcc()->PLLCFGR = (25U << RCC_PLLCFGR_PLLM_Pos) |
+                         (192U << RCC_PLLCFGR_PLLN_Pos) |
+                         (0U << RCC_PLLCFGR_PLLP_Pos) |
+                         RCC_PLLCFGR_PLLSRC_HSE |
+                         (4U << RCC_PLLCFGR_PLLQ_Pos);
+    } else {
+        rcc()->PLLCFGR = (16U << RCC_PLLCFGR_PLLM_Pos) |
+                         (192U << RCC_PLLCFGR_PLLN_Pos) |
+                         (0U << RCC_PLLCFGR_PLLP_Pos) |
+                         (4U << RCC_PLLCFGR_PLLQ_Pos);
+    }
 
     rcc()->CR |= RCC_CR_PLLON;
     while ((rcc()->CR & RCC_CR_PLLRDY) == 0U) {
+        nopDelay();
     }
 
     flash()->ACR = FLASH_ACR_ICEN | FLASH_ACR_DCEN | FLASH_ACR_PRFTEN | FLASH_ACR_LATENCY_3WS;
@@ -424,6 +514,7 @@ void configureClock25Mhz() {
     rcc()->CFGR &= ~RCC_CFGR_SW_MASK;
     rcc()->CFGR |= RCC_CFGR_SW_PLL;
     while ((rcc()->CFGR & RCC_CFGR_SWS_MASK) != RCC_CFGR_SWS_PLL) {
+        nopDelay();
     }
 }
 
@@ -439,16 +530,20 @@ void configureGpio() {
     rcc()->AHB1ENR |= (RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_GPIOCEN);
     (void)rcc()->AHB1ENR;
 
+    // PC13: светодиод диагностики
     gpioC()->MODER &= ~(3U << (LED_PIN_NUM * 2U));
     gpioC()->MODER |=  (1U << (LED_PIN_NUM * 2U));
     gpioC()->OTYPER &= ~LED_PIN_MASK;
     gpioC()->OSPEEDR &= ~(3U << (LED_PIN_NUM * 2U));
     gpioC()->OSPEEDR |=  (1U << (LED_PIN_NUM * 2U));
     gpioC()->PUPDR &= ~(3U << (LED_PIN_NUM * 2U));
+    ledOff();
 
+    // PA9: VBUS (вход без подтяжек)
     gpioA()->MODER &= ~(3U << (9U * 2U));
     gpioA()->PUPDR &= ~(3U << (9U * 2U));
 
+    // PA11 (DM) и PA12 (DP): AF10 (OTG_FS)
     for (uint32_t pin = 11U; pin <= 12U; ++pin) {
         gpioA()->MODER &= ~(3U << (pin * 2U));
         gpioA()->MODER |=  (2U << (pin * 2U));
@@ -492,12 +587,14 @@ void readFifoWords(uint8_t* dst, uint16_t len) {
 void flushTxFifo(uint32_t num) {
     otgReg(OTG_GRSTCTL_OFF) = GRSTCTL_TXFFLSH | (num << 6);
     while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_TXFFLSH) != 0U) {
+        nopDelay();
     }
 }
 
 void flushRxFifo() {
     otgReg(OTG_GRSTCTL_OFF) = GRSTCTL_RXFFLSH;
     while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_RXFFLSH) != 0U) {
+        nopDelay();
     }
 }
 
@@ -575,14 +672,14 @@ void handleSetupPacket(const uint8_t setup[8]) {
 
     (void)wIndex;
 
-    if (bRequest == 0x05U) {
+    if (bRequest == 0x05U) { // SET_ADDRESS
         g_pendingSetAddr = static_cast<uint8_t>(wValue & 0x7FU);
         g_hasPendingAddr = true;
         sendEp0ZeroStatus();
         return;
     }
 
-    if (bRequest == 0x06U) {
+    if (bRequest == 0x06U) { // GET_DESCRIPTOR
         const uint8_t descType  = static_cast<uint8_t>((wValue >> 8) & 0xFFU);
         const uint8_t descIndex = static_cast<uint8_t>(wValue & 0xFFU);
 
@@ -608,16 +705,21 @@ void handleSetupPacket(const uint8_t setup[8]) {
         }
     }
 
-    if (bRequest == 0x09U) {
+    if (bRequest == 0x09U) { // SET_CONFIGURATION
         g_usbConfigured = (wValue != 0U);
         g_txBusy = false;
+        if (g_usbConfigured) {
+            g_stage = (g_pktCounter > 0U) ? 5U : 4U;
+        } else {
+            g_stage = 2U;
+        }
         otgReg(OTG_DIEPCTL1_OFF) = DIEPCTL_USBAEP | DIEPCTL_EPTYP_INTR | DIEPCTL_SD0PID | DIEPCTL_SNAK | XFIRE_EP_SIZE;
         armEp1Out64(true);
         sendEp0ZeroStatus();
         return;
     }
 
-    if ((bmRequestType & 0x60U) == 0x20U && bRequest == 0x0AU) {
+    if ((bmRequestType & 0x60U) == 0x20U && bRequest == 0x0AU) { // HID SET_IDLE
         sendEp0ZeroStatus();
         return;
     }
@@ -631,6 +733,7 @@ void onUsbReset() {
     g_hasPendingAddr = false;
     g_txBusy = false;
     g_hasNewRx = false;
+    g_stage = 3U;
 
     flushTxFifo(16U);
     flushRxFifo();
@@ -638,6 +741,7 @@ void onUsbReset() {
     otgReg(OTG_DCFG_OFF) &= ~(0x7FU << 4);
     otgReg(OTG_DIEPCTL0_OFF) &= ~3U;
 
+    // FIFO (32-bit words): RX=128, TX0=32, TX1=32
     otgReg(OTG_GRXFSIZ_OFF)  = 128U;
     otgReg(OTG_DIEPTXF0_OFF) = (32U << 16) | 128U;
     otgReg(OTG_DIEPTXF1_OFF) = (32U << 16) | 160U;
@@ -662,6 +766,7 @@ void initXfireUsbHid() {
 
     otgReg(OTG_GRSTCTL_OFF) |= GRSTCTL_CSRST;
     while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_CSRST) != 0U) {
+        nopDelay();
     }
     delayMs(5U);
 
@@ -669,8 +774,7 @@ void initXfireUsbHid() {
     otgReg(OTG_GUSBCFG_OFF) |= (GUSBCFG_PHYSEL | GUSBCFG_TRDT_16BIT | GUSBCFG_FDMOD);
     delayMs(25U);
 
-    otgReg(OTG_DCFG_OFF) &= ~3U;
-    otgReg(OTG_DCFG_OFF) |= 3U;
+    otgReg(OTG_DCFG_OFF) = (otgReg(OTG_DCFG_OFF) & ~3U) | 3U;
 
     ignoreVbusPa9();
 
@@ -678,10 +782,11 @@ void initXfireUsbHid() {
                               GINT_IEPINT | GINT_OEPINT | GINT_USBSUSP | GINT_WKUPIINT;
     otgReg(OTG_GAHBCFG_OFF) |= (GAHBCFG_GINTMSK | GAHBCFG_TXFELVL);
 
-    nvic()->IP[OTG_FS_IRQ_NUM] = static_cast<uint8_t>(5U << 4);
-    nvic()->ISER[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
+    // Опрос событий выполняется в основном цикле без конфликтов с прерыванием OTG_FS
+    nvic()->ICER[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
 
     otgReg(OTG_DCTL_OFF) &= ~DCTL_SDIS;
+    g_stage = 2U;
 }
 
 void sendXfireInPacket(const uint8_t pkt[XFIRE_EP_SIZE]) {
@@ -727,7 +832,9 @@ void pollUsbEventsUnlocked() {
         armEp0OutSetup();
     }
 
-    while ((otgReg(OTG_GINTSTS_OFF) & GINT_RXFLVL) != 0U) {
+    uint32_t rxGuard = 0U;
+    while ((otgReg(OTG_GINTSTS_OFF) & GINT_RXFLVL) != 0U && rxGuard < 32U) {
+        ++rxGuard;
         const uint32_t rxstsp = otgReg(OTG_GRXSTSP_OFF);
         const uint32_t epnum  = rxstsp & 0xFU;
         const uint16_t bcnt   = static_cast<uint16_t>((rxstsp >> 4) & 0x7FFU);
@@ -850,7 +957,7 @@ extern "C" void SystemInit(void) {
     __asm volatile("dsb");
     __asm volatile("isb");
 
-    configureClock25Mhz();
+    configureClockSafe();
 }
 
 extern "C" void SysTick_Handler(void) {
@@ -858,13 +965,14 @@ extern "C" void SysTick_Handler(void) {
 }
 
 extern "C" void OTG_FS_IRQHandler(void) {
-    pollUsbEventsUnlocked();
+    // Прерывание OTG_FS отключено в NVIC; опрос идет в pollUsbEvents()
 }
 
 using IsrHandlerFn = void (*)(void);
 
+// 16 системных векторов (0..15) + 86 внешних IRQ (16..101, IRQ 0..85) = 102 слова
 extern "C" __attribute__((section(".isr_vector"), aligned(4), used))
-const IsrHandlerFn g_vectorTable[] = {
+const IsrHandlerFn g_vectorTable[102] = {
     reinterpret_cast<IsrHandlerFn>(&_estack),
     Reset_Handler,
     NMI_Handler,
@@ -896,31 +1004,35 @@ const IsrHandlerFn g_vectorTable[] = {
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler
 };
 
 int main(void) {
+    // Этап 1: SysTick и GPIO готовы
     configureSysTick96Mhz();
     configureGpio();
+    g_stage = 1U;
+    indicateStageBlocking(1U);
 
-    ledOn();
-    delayMs(1000U);
-
-    ledOff();
-    delayMs(1000U);
-
+    // Этап 2: USB OTG FS инициализирован
     initXfireUsbHid();
+    indicateStageBlocking(2U);
+
+    const uint32_t t0 = getTickMs();
+    g_blinkTarget = g_stage;
+    g_blinkCount  = 0U;
+    g_blinkLedOn  = false;
+    g_blinkPause  = false;
+    g_blinkMarkMs = t0;
 
     while (true) {
+        // Опрос событий USB OTG FS на полной скорости цикла
         pollUsbEvents();
 
-        if (g_usbConfigured) {
-            ledOn();
-        } else {
-            ledOff();
-        }
+        // Неблокирующая индикация этапа (шаг >= 500 мс)
+        updateStageBlinkNonBlocking(getTickMs());
 
+        // Обработка входящего 64-байтного пакета по EP1 OUT и отправка ответа по EP1 IN
         if (g_hasNewRx) {
             const uint32_t primask = enterCritical();
             uint8_t localRx[XFIRE_EP_SIZE];
@@ -930,6 +1042,7 @@ int main(void) {
 
             buildResponsePacket(localRx, g_txBuf);
             sendXfireInPacket(g_txBuf);
+            g_stage = 5U;
         }
     }
 }
