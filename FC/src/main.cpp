@@ -29,10 +29,8 @@ int main(void);
 
 namespace {
 
-// Частота внешнего кварца на плате: 25U (стандарт Black Pill) или 8U
 constexpr uint32_t HSE_CRYSTAL_MHZ    = 25U;
 
-// Базовые адреса периферии STM32F411CEU6 (RM0383)
 constexpr uint32_t PERIPH_BASE_ADDR   = 0x40000000UL;
 constexpr uint32_t APB1PERIPH_BASE    = PERIPH_BASE_ADDR + 0x00000UL;
 constexpr uint32_t APB2PERIPH_BASE    = PERIPH_BASE_ADDR + 0x10000UL;
@@ -53,7 +51,6 @@ constexpr uint32_t NVIC_BASE_ADDR     = SCS_BASE_ADDR + 0x0100UL;
 
 constexpr uint32_t OTG_FS_IRQ_NUM     = 67U;
 
-// Смещения регистров USB OTG FS (STM32F411 RM0383)
 constexpr uint32_t OTG_GOTGCTL_OFF    = 0x0000UL;
 constexpr uint32_t OTG_GAHBCFG_OFF    = 0x0008UL;
 constexpr uint32_t OTG_GUSBCFG_OFF    = 0x000CUL;
@@ -90,7 +87,6 @@ constexpr uint32_t OTG_DOEPTSIZ1_OFF  = 0x0B30UL;
 constexpr uint32_t OTG_FIFO0_OFF      = 0x1000UL;
 constexpr uint32_t OTG_FIFO1_OFF      = 0x2000UL;
 
-// Битовые маски USB OTG FS
 constexpr uint32_t GOTGCTL_BVALOEN    = (1U << 6);
 constexpr uint32_t GOTGCTL_BVALOVAL   = (1U << 7);
 
@@ -261,7 +257,6 @@ constexpr uint16_t XFIRE_PID     = 0xAF11U;
 constexpr uint32_t LED_PIN_NUM   = 13U;
 constexpr uint32_t LED_PIN_MASK  = (1U << LED_PIN_NUM);
 
-// Шаг индикации: 500 мс (0.5 сек), пауза между циклами: 1500 мс (1.5 сек)
 constexpr uint32_t STEP_INTERVAL_MS = 500U;
 constexpr uint32_t SERIES_PAUSE_MS  = 1500U;
 
@@ -356,13 +351,6 @@ volatile bool     g_usbConfigured = false;
 volatile bool     g_hasNewRx = false;
 volatile bool     g_txBusy = false;
 
-// Этапы выполнения:
-// 1 = старт main, SysTick и GPIO готовы
-// 2 = initXfireUsbHid завершен
-// 3 = получен USB Reset от хоста
-// 4 = получен SETUP запрос на EP0
-// 5 = SET_CONFIGURATION выполнен
-// 6 = принят пакет по EP1 OUT и отправлен ответ по EP1 IN
 volatile uint8_t  g_stage = 1U;
 
 uint8_t  g_blinkTarget = 1U;
@@ -582,14 +570,18 @@ void readFifoWords(uint8_t* dst, uint16_t len) {
 
 void flushTxFifo(uint32_t num) {
     otgReg(OTG_GRSTCTL_OFF) = GRSTCTL_TXFFLSH | (num << 6);
-    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_TXFFLSH) != 0U) {
+    uint32_t guard = 0U;
+    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_TXFFLSH) != 0U && guard < 200000U) {
+        ++guard;
         nopDelay();
     }
 }
 
 void flushRxFifo() {
     otgReg(OTG_GRSTCTL_OFF) = GRSTCTL_RXFFLSH;
-    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_RXFFLSH) != 0U) {
+    uint32_t guard = 0U;
+    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_RXFFLSH) != 0U && guard < 200000U) {
+        ++guard;
         nopDelay();
     }
 }
@@ -760,6 +752,9 @@ void onUsbReset() {
 }
 
 void initXfireUsbHid() {
+    // Прерывание OTG_FS отключаем в NVIC — работаем через безопасный pollUsbEvents()
+    nvic()->ICER[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
+
     rcc()->APB2ENR |= RCC_APB2ENR_SYSCFGEN;
     (void)rcc()->APB2ENR;
     rcc()->AHB2ENR |= RCC_AHB2ENR_OTGFSEN;
@@ -771,7 +766,9 @@ void initXfireUsbHid() {
     delayMs(10U);
 
     otgReg(OTG_GRSTCTL_OFF) |= GRSTCTL_CSRST;
-    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_CSRST) != 0U) {
+    uint32_t rstGuard = 0U;
+    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_CSRST) != 0U && rstGuard < 200000U) {
+        ++rstGuard;
         nopDelay();
     }
     delayMs(5U);
@@ -787,9 +784,6 @@ void initXfireUsbHid() {
     otgReg(OTG_GINTMSK_OFF) = GINT_USBRST | GINT_ENUMDNE | GINT_RXFLVL |
                               GINT_IEPINT | GINT_OEPINT | GINT_USBSUSP | GINT_WKUPIINT;
     otgReg(OTG_GAHBCFG_OFF) |= (GAHBCFG_GINTMSK | GAHBCFG_TXFELVL);
-
-    nvic()->IP[OTG_FS_IRQ_NUM] = 0x60U;
-    nvic()->ISER[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
 
     otgReg(OTG_DCTL_OFF) &= ~DCTL_SDIS;
     g_stage = 2U;
@@ -973,12 +967,11 @@ extern "C" void SysTick_Handler(void) {
 }
 
 extern "C" void OTG_FS_IRQHandler(void) {
-    pollUsbEventsUnlocked();
+    // Прерывание OTG_FS не используется в NVIC; события читаются в pollUsbEvents()
 }
 
 using IsrHandlerFn = void (*)(void);
 
-// 16 системных векторов (0..15) + 86 внешних IRQ (16..101, IRQ 0..85) = 102 слова
 extern "C" __attribute__((section(".isr_vector"), aligned(4), used))
 const IsrHandlerFn g_vectorTable[102] = {
     reinterpret_cast<IsrHandlerFn>(&_estack),
