@@ -1,9 +1,9 @@
-TARGET = fc401
+TARGET = xfire_f411
 BUILD_DIR = build
 
 CXX_SRCS = src/main.cpp
-ASM_SRCS = startup/startup_stm32f401cc.s
-LDSCRIPT = linker/STM32F401CC_FLASH.ld
+ASM_SRCS = startup/startup_stm32f411ce.s
+LDSCRIPT = linker/STM32F411CE_FLASH.ld
 
 PREFIX = arm-none-eabi-
 CC      = $(PREFIX)gcc
@@ -14,10 +14,10 @@ SZ      = $(PREFIX)size
 
 MCU = -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard
 
-CXX_FLAGS = $(MCU) -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter \
+CXX_FLAGS = $(MCU) -DSTM32F411xE -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter \
             -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti
 
-AS_FLAGS = $(MCU) -x assembler-with-cpp
+AS_FLAGS = $(MCU) -DSTM32F411xE -x assembler-with-cpp
 
 LDFLAGS = $(MCU) -T$(LDSCRIPT) -nodefaultlibs \
           -Wl,-Map=$(BUILD_DIR)/$(TARGET).map,--cref -Wl,--gc-sections \
