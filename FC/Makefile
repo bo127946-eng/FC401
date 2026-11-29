@@ -9,6 +9,7 @@ CC        = $(PREFIX)gcc
 CXX       = $(PREFIX)g++
 CP        = $(PREFIX)objcopy
 SZ        = $(PREFIX)size
+OD        = $(PREFIX)objdump
 
 MCU       = -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard
 
@@ -39,7 +40,11 @@ $(BUILD_DIR)/$(TARGET).bin: $(BUILD_DIR)/$(TARGET).elf
 $(BUILD_DIR)/$(TARGET).hex: $(BUILD_DIR)/$(TARGET).elf
 	$(CP) -O ihex $< $@
 
+disasm: $(BUILD_DIR)/$(TARGET).elf
+	$(OD) -s -j .isr_vector $<
+	$(OD) -d -S $< > $(BUILD_DIR)/$(TARGET).lst
+
 clean:
 	rm -rf $(BUILD_DIR)
 
-.PHONY: all clean
+.PHONY: all disasm clean
