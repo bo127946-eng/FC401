@@ -29,7 +29,7 @@ int main(void);
 
 namespace {
 
-// Зафиксировано 25 МГц для кварца HSE
+// Кварц на плате: 25.000 МГц
 constexpr uint32_t HSE_CRYSTAL_MHZ    = 25U;
 
 constexpr uint32_t PERIPH_BASE_ADDR   = 0x40000000UL;
@@ -240,6 +240,7 @@ constexpr uint32_t RCC_CFGR_PPRE2_DIV1    = (0U << 13);
 
 constexpr uint32_t RCC_AHB1ENR_GPIOAEN    = (1U << 0);
 constexpr uint32_t RCC_AHB1ENR_GPIOCEN    = (1U << 2);
+constexpr uint32_t RCC_AHB2RSTR_OTGFSRST  = (1U << 7);
 constexpr uint32_t RCC_AHB2ENR_OTGFSEN    = (1U << 7);
 constexpr uint32_t RCC_APB1ENR_PWREN      = (1U << 28);
 constexpr uint32_t RCC_APB2ENR_SYSCFGEN   = (1U << 14);
@@ -357,10 +358,10 @@ volatile bool     g_hasNewRx = false;
 volatile bool     g_txBusy = false;
 volatile bool     g_hseReady = false;
 
-// 2 = HSE (25 МГц) не завелся, работа на HSI
-// 3 = получен 1-й USB Reset (HSE готов)
-// 4 = после USBRST поднят ENUMDNE (bit 13) или OEPINT (bit 19) или RXFLVL
-// 5 = вызван handleSetupPacket для SETUP-пакета
+// 2 = HSE (25.000 МГц) не завелся, работа на HSI
+// 3 = получен 1-й USB Reset (HSE готов), но ENUMDNE / OEPINT / RXFLVL еще не было
+// 4 = поднят ENUMDNE (bit 13)
+// 5 = поднят OEPINT (bit 19) или RXFLVL или вызван handleSetupPacket
 // 6 = выполнен SET_CONFIGURATION или обмен по EP1
 // 7 = получено >= 2 USB Reset (повторный сброс шины)
 volatile uint8_t  g_stage = 3U;
@@ -465,10 +466,10 @@ void updateStageBlinkNonBlocking(uint32_t nowMs) {
     }
 }
 
-void ignoreVbusPa9() {
+void applyUsbPhyPowerAndVbus() {
     otgReg(OTG_GOTGCTL_OFF) |= (GOTGCTL_BVALOEN | GOTGCTL_BVALOVAL);
-    otgReg(OTG_GCCFG_OFF)  |= GCCFG_PWRDWN;
     otgReg(OTG_GCCFG_OFF)  &= ~GCCFG_VBDEN;
+    otgReg(OTG_GCCFG_OFF)  |= GCCFG_PWRDWN;
 }
 
 void configureClockSafe() {
@@ -774,7 +775,9 @@ void onUsbReset() {
         g_stage = (g_resetCount >= 2U) ? 7U : 3U;
     }
 
-    otgReg(OTG_GUSBCFG_OFF) |= (GUSBCFG_PHYSEL | GUSBCFG_FDMOD);
+    applyUsbPhyPowerAndVbus();
+    otgReg(OTG_GUSBCFG_OFF) &= ~(GUSBCFG_TOCAL_MASK | (0xFU << 10));
+    otgReg(OTG_GUSBCFG_OFF) |= (GUSBCFG_PHYSEL | GUSBCFG_TRDT_16BIT | GUSBCFG_FDMOD);
 
     flushTxFifo(16U);
     flushRxFifo();
@@ -803,13 +806,20 @@ void initXfireUsbHid() {
 
     rcc()->APB2ENR |= RCC_APB2ENR_SYSCFGEN;
     (void)rcc()->APB2ENR;
+
+    rcc()->AHB2RSTR |= RCC_AHB2RSTR_OTGFSRST;
+    for (volatile uint32_t i = 0U; i < 2000U; ++i) {
+        nopDelay();
+    }
+    rcc()->AHB2RSTR &= ~RCC_AHB2RSTR_OTGFSRST;
+
     rcc()->AHB2ENR |= RCC_AHB2ENR_OTGFSEN;
     (void)rcc()->AHB2ENR;
 
-    ignoreVbusPa9();
-
+    // Включаем питание PHY до CSRST согласно последовательности OTG_FS
+    applyUsbPhyPowerAndVbus();
     otgReg(OTG_DCTL_OFF) |= DCTL_SDIS;
-    delayMs(10U);
+    delayMs(80U);
 
     otgReg(OTG_GRSTCTL_OFF) |= GRSTCTL_CSRST;
     uint32_t rstGuard = 0U;
@@ -819,14 +829,14 @@ void initXfireUsbHid() {
     }
     delayMs(5U);
 
+    applyUsbPhyPowerAndVbus();
     otgReg(OTG_GUSBCFG_OFF) &= ~(GUSBCFG_TOCAL_MASK | (0xFU << 10));
     otgReg(OTG_GUSBCFG_OFF) |= (GUSBCFG_PHYSEL | GUSBCFG_TRDT_16BIT | GUSBCFG_FDMOD);
     delayMs(25U);
 
     otgReg(OTG_DCFG_OFF) = (otgReg(OTG_DCFG_OFF) & ~3U) | 3U;
 
-    ignoreVbusPa9();
-
+    otgReg(OTG_GINTSTS_OFF) = 0xFFFFFFFFUL;
     otgReg(OTG_GINTMSK_OFF) = GINT_USBRST | GINT_ENUMDNE | GINT_RXFLVL |
                               GINT_IEPINT | GINT_OEPINT | GINT_USBSUSP | GINT_WKUPIINT;
     otgReg(OTG_GAHBCFG_OFF) |= (GAHBCFG_GINTMSK | GAHBCFG_TXFELVL);
@@ -861,7 +871,7 @@ void buildResponsePacket(const uint8_t inData[XFIRE_EP_SIZE], uint8_t outData[XF
 }
 
 void pollUsbEventsUnlocked() {
-    ignoreVbusPa9();
+    applyUsbPhyPowerAndVbus();
 
     uint32_t gintsts = otgReg(OTG_GINTSTS_OFF);
 
@@ -883,8 +893,8 @@ void pollUsbEventsUnlocked() {
     uint32_t rxGuard = 0U;
     while ((otgReg(OTG_GINTSTS_OFF) & GINT_RXFLVL) != 0U && rxGuard < 32U) {
         ++rxGuard;
-        if (g_stage < 4U) {
-            g_stage = 4U;
+        if (g_stage < 5U) {
+            g_stage = 5U;
         }
         const uint32_t rxstsp = otgReg(OTG_GRXSTSP_OFF);
         const uint32_t epnum  = rxstsp & 0xFU;
@@ -910,9 +920,6 @@ void pollUsbEventsUnlocked() {
 
     gintsts = otgReg(OTG_GINTSTS_OFF);
     if ((gintsts & GINT_IEPINT) != 0U) {
-        if (g_stage < 4U) {
-            g_stage = 4U;
-        }
         const uint32_t daint = otgReg(OTG_DAINT_OFF);
         if ((daint & (1U << 0)) != 0U) {
             const uint32_t ep0int = otgReg(OTG_DIEPINT0_OFF);
@@ -937,8 +944,8 @@ void pollUsbEventsUnlocked() {
 
     gintsts = otgReg(OTG_GINTSTS_OFF);
     if ((gintsts & GINT_OEPINT) != 0U) {
-        if (g_stage < 4U) {
-            g_stage = 4U;
+        if (g_stage < 5U) {
+            g_stage = 5U;
         }
         const uint32_t daint = otgReg(OTG_DAINT_OFF);
         if ((daint & (1U << 16)) != 0U) {
