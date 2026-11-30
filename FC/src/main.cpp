@@ -1,7 +1,6 @@
 #include <stdint.h>
 #include <string.h>
 
-
 extern "C" {
     extern uint32_t _estack;
     extern uint32_t _sidata;
@@ -46,7 +45,7 @@ constexpr uint32_t GPIOC_BASE_ADDR    = AHB1PERIPH_BASE + 0x0800UL;
 constexpr uint32_t RCC_BASE_ADDR      = AHB1PERIPH_BASE + 0x3800UL;
 constexpr uint32_t FLASH_R_BASE_ADDR  = AHB1PERIPH_BASE + 0x3C00UL;
 constexpr uint32_t PWR_BASE_ADDR      = APB1PERIPH_BASE + 0x7000UL;
-constexpr uint32_t USB_OTG_FS_BASE    = AHB2PERIPH_BASE + 0x00000UL;
+constexpr uint32_t USB_OTG_FS_BASE    = AHB2PERIPH_BASE + 0x0000UL;
 
 constexpr uint32_t SCS_BASE_ADDR      = 0xE000E000UL;
 constexpr uint32_t SCB_VTOR_ADDR      = SCS_BASE_ADDR + 0x0D08UL;
@@ -116,8 +115,15 @@ constexpr uint32_t GINT_IEPINT        = (1U << 18);
 constexpr uint32_t GINT_OEPINT        = (1U << 19);
 constexpr uint32_t GINT_WKUPIINT      = (1U << 31);
 
+// STM32F411 OTG_FS_GCCFG (RM0383):
+// bit 16: PWRDWN (1 = transceiver active)
+// bit 18: VBUSASEN (0 = disable A-device VBUS sensing)
+// bit 19: VBUSBSEN (0 = disable B-device VBUS sensing)
+// bit 21: NOVBUSSENS (1 = VBUS sensing disabled, internal D+ pull-up enabled without PA9)
 constexpr uint32_t GCCFG_PWRDWN       = (1U << 16);
-constexpr uint32_t GCCFG_VBDEN        = (1U << 21);
+constexpr uint32_t GCCFG_VBUSASEN     = (1U << 18);
+constexpr uint32_t GCCFG_VBUSBSEN     = (1U << 19);
+constexpr uint32_t GCCFG_NOVBUSSENS   = (1U << 21);
 
 constexpr uint32_t DCTL_SDIS          = (1U << 1);
 
@@ -220,8 +226,12 @@ inline volatile uint32_t& otgFifo(uint32_t epNum) {
     return *reinterpret_cast<volatile uint32_t*>(base);
 }
 
+constexpr uint32_t RCC_CR_HSION           = (1U << 0);
+constexpr uint32_t RCC_CR_HSIRDY          = (1U << 1);
 constexpr uint32_t RCC_CR_HSEON           = (1U << 16);
 constexpr uint32_t RCC_CR_HSERDY          = (1U << 17);
+constexpr uint32_t RCC_CR_HSEBYP          = (1U << 18);
+constexpr uint32_t RCC_CR_CSSON           = (1U << 19);
 constexpr uint32_t RCC_CR_PLLON           = (1U << 24);
 constexpr uint32_t RCC_CR_PLLRDY          = (1U << 25);
 
@@ -274,7 +284,7 @@ constexpr uint16_t XFIRE_PID     = 0xAF11U;
 constexpr uint32_t LED_PIN_NUM   = 13U;
 constexpr uint32_t LED_PIN_MASK  = (1U << LED_PIN_NUM);
 
-constexpr uint32_t STEP_INTERVAL_MS = 500U;
+constexpr uint32_t STEP_INTERVAL_MS = 450U;
 constexpr uint32_t SERIES_PAUSE_MS  = 1500U;
 
 constexpr uint8_t kXfireHidReportDesc[] = {
@@ -369,7 +379,7 @@ volatile bool     g_usbConfigured = false;
 volatile bool     g_hasNewRx = false;
 volatile bool     g_txBusy = false;
 volatile bool     g_hasPendingTx = false;
-volatile bool     g_hseReady = false;
+volatile bool     g_pllOnHse = false;
 
 volatile uint8_t  g_stage = 2U;
 volatile uint32_t g_resetCount = 0U;
@@ -488,17 +498,57 @@ void updateStageBlinkNonBlocking(uint32_t nowMs) {
 }
 
 void applyUsbPhyPowerAndVbus() {
+    // STM32F411: disable VBUS sensing on PA9 (NOVBUSSENS = 1) and enable internal D+ pull-up
+    otgReg(OTG_GCCFG_OFF) &= ~(GCCFG_VBUSASEN | GCCFG_VBUSBSEN);
+    otgReg(OTG_GCCFG_OFF) |= (GCCFG_PWRDWN | GCCFG_NOVBUSSENS);
     otgReg(OTG_GOTGCTL_OFF) |= (GOTGCTL_BVALOEN | GOTGCTL_BVALOVAL);
-    otgReg(OTG_GCCFG_OFF)  &= ~GCCFG_VBDEN;
-    otgReg(OTG_GCCFG_OFF)  |= GCCFG_PWRDWN;
+}
+
+bool tryLockPll(uint32_t pllm, bool useHse) {
+    rcc()->CR &= ~RCC_CR_PLLON;
+    for (uint32_t wait = 0U; wait < 300000U; ++wait) {
+        if ((rcc()->CR & RCC_CR_PLLRDY) == 0U) {
+            break;
+        }
+        nopDelay();
+    }
+
+    // VCO_in = Src / pllm = 1 MHz
+    // VCO_out = 1 MHz * 192 = 192 MHz
+    // SYSCLK = 192 / 2 (PLLP=0) = 96 MHz
+    // USB48M = 192 / 4 (PLLQ=4) = 48 MHz
+    uint32_t cfg = (pllm << RCC_PLLCFGR_PLLM_Pos) |
+                   (192U << RCC_PLLCFGR_PLLN_Pos) |
+                   (0U << RCC_PLLCFGR_PLLP_Pos) |
+                   (4U << RCC_PLLCFGR_PLLQ_Pos);
+    if (useHse) {
+        cfg |= RCC_PLLCFGR_PLLSRC_HSE;
+    }
+    rcc()->PLLCFGR = cfg;
+
+    rcc()->CR |= RCC_CR_PLLON;
+    for (uint32_t wait = 0U; wait < 1500000U; ++wait) {
+        if ((rcc()->CR & RCC_CR_PLLRDY) != 0U) {
+            return true;
+        }
+        nopDelay();
+    }
+
+    rcc()->CR &= ~RCC_CR_PLLON;
+    return false;
 }
 
 void configureClockSafe() {
     rcc()->CIR = 0U;
 
-    rcc()->APB1ENR |= RCC_APB1ENR_PWREN;
-    (void)rcc()->APB1ENR;
-    pwr()->CR = (pwr()->CR & ~PWR_CR_VOS_MASK) | PWR_CR_VOS_SCALE1;
+    // Ensure HSI is on and selected before reconfiguring PLL
+    rcc()->CR |= RCC_CR_HSION;
+    for (uint32_t wait = 0U; wait < 300000U; ++wait) {
+        if ((rcc()->CR & RCC_CR_HSIRDY) != 0U) {
+            break;
+        }
+        nopDelay();
+    }
 
     if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) != RCC_CFGR_SWS_HSI) {
         rcc()->CFGR = (rcc()->CFGR & ~RCC_CFGR_SW_MASK) | RCC_CFGR_SW_HSI;
@@ -510,57 +560,62 @@ void configureClockSafe() {
         }
     }
 
-    rcc()->CR &= ~RCC_CR_PLLON;
-    for (uint32_t wait = 0U; wait < 200000U; ++wait) {
-        if ((rcc()->CR & RCC_CR_PLLRDY) == 0U) {
-            break;
-        }
-        nopDelay();
-    }
-
-    bool useHse = false;
-    rcc()->CR |= RCC_CR_HSEON;
-    for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
-        if ((rcc()->CR & RCC_CR_HSERDY) != 0U) {
-            useHse = true;
-            break;
-        }
-        nopDelay();
-    }
-    g_hseReady = useHse;
+    rcc()->APB1ENR |= RCC_APB1ENR_PWREN;
+    (void)rcc()->APB1ENR;
+    pwr()->CR = (pwr()->CR & ~PWR_CR_VOS_MASK) | PWR_CR_VOS_SCALE1;
 
     flash()->ACR = FLASH_ACR_ICEN | FLASH_ACR_DCEN | FLASH_ACR_PRFTEN | FLASH_ACR_LATENCY_3WS;
 
     rcc()->CFGR &= ~(RCC_CFGR_HPRE_MASK | RCC_CFGR_PPRE1_MASK | RCC_CFGR_PPRE2_MASK);
     rcc()->CFGR |= (RCC_CFGR_HPRE_DIV1 | RCC_CFGR_PPRE1_DIV2 | RCC_CFGR_PPRE2_DIV1);
 
-    if (useHse && HSE_CRYSTAL_MHZ >= 2U && HSE_CRYSTAL_MHZ <= 63U) {
-        rcc()->PLLCFGR = (HSE_CRYSTAL_MHZ << RCC_PLLCFGR_PLLM_Pos) |
-                         (192U << RCC_PLLCFGR_PLLN_Pos) |
-                         (0U << RCC_PLLCFGR_PLLP_Pos) |
-                         RCC_PLLCFGR_PLLSRC_HSE |
-                         (4U << RCC_PLLCFGR_PLLQ_Pos);
-    } else {
-        rcc()->PLLCFGR = (16U << RCC_PLLCFGR_PLLM_Pos) |
-                         (192U << RCC_PLLCFGR_PLLN_Pos) |
-                         (0U << RCC_PLLCFGR_PLLP_Pos) |
-                         (4U << RCC_PLLCFGR_PLLQ_Pos);
-    }
-
-    rcc()->CR |= RCC_CR_PLLON;
-    bool pllLocked = false;
-    for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
-        if ((rcc()->CR & RCC_CR_PLLRDY) != 0U) {
-            pllLocked = true;
+    // Clean reset of HSE state before starting slow 25 MHz crystal
+    rcc()->CR &= ~(RCC_CR_HSEON | RCC_CR_HSEBYP | RCC_CR_CSSON);
+    for (uint32_t wait = 0U; wait < 200000U; ++wait) {
+        if ((rcc()->CR & RCC_CR_HSERDY) == 0U) {
             break;
         }
         nopDelay();
+    }
+
+    bool hseReady = false;
+    rcc()->CR |= RCC_CR_HSEON;
+    // Extended timeout (~4M iterations at 16 MHz HSI) for slow-starting 25 MHz crystals
+    for (uint32_t wait = 0U; wait < 4000000U; ++wait) {
+        if ((rcc()->CR & RCC_CR_HSERDY) != 0U) {
+            hseReady = true;
+            break;
+        }
+        nopDelay();
+    }
+
+    if (hseReady) {
+        // Extra stabilization delay for high-ESR Chinese 25 MHz crystals
+        for (volatile uint32_t settle = 0U; settle < 50000U; ++settle) {
+            nopDelay();
+        }
+    }
+
+    bool pllLocked = false;
+    bool usingHse = false;
+
+    if (hseReady && tryLockPll(HSE_CRYSTAL_MHZ, true)) {
+        pllLocked = true;
+        usingHse = true;
+    } else {
+        // Fallback: lock PLL on 16 MHz HSI (16 / 16 * 192 / 4 = 48 MHz USB, 96 MHz SYSCLK)
+        rcc()->CR &= ~RCC_CR_HSEON;
+        if (tryLockPll(16U, false)) {
+            pllLocked = true;
+            usingHse = false;
+        }
     }
 
     if (!pllLocked) {
         flash()->ACR = (flash()->ACR & ~FLASH_ACR_LATENCY_MASK) | FLASH_ACR_LATENCY_0WS;
         rcc()->CFGR &= ~(RCC_CFGR_HPRE_MASK | RCC_CFGR_PPRE1_MASK | RCC_CFGR_PPRE2_MASK);
         g_sysClkHz = HSI_CLOCK_HZ;
+        g_pllOnHse = false;
         rcc()->CIR = RCC_CIR_CLEAR_ALL;
         return;
     }
@@ -569,6 +624,7 @@ void configureClockSafe() {
     for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
         if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) == RCC_CFGR_SWS_PLL) {
             g_sysClkHz = PLL_SYSCLK_HZ;
+            g_pllOnHse = usingHse;
             break;
         }
         nopDelay();
@@ -887,9 +943,6 @@ void onUsbReset() {
     otgReg(OTG_DOEPCTL1_OFF) = 0U;
 
     ++g_resetCount;
-    if (g_stage == 2U || g_stage == 3U || g_stage == 7U) {
-        g_stage = (g_resetCount >= 2U) ? 7U : 3U;
-    }
 
     applyUsbPhyPowerAndVbus();
     otgReg(OTG_GUSBCFG_OFF) &= ~(GUSBCFG_TOCAL_MASK | (0xFU << 10));
@@ -925,7 +978,7 @@ void initXfireUsbHid() {
     (void)rcc()->APB2ENR;
 
     rcc()->AHB2RSTR |= RCC_AHB2RSTR_OTGFSRST;
-    for (volatile uint32_t i = 0U; i < 2000U; ++i) {
+    for (volatile uint32_t i = 0U; i < 4000U; ++i) {
         nopDelay();
     }
     rcc()->AHB2RSTR &= ~RCC_AHB2RSTR_OTGFSRST;
@@ -935,7 +988,7 @@ void initXfireUsbHid() {
 
     applyUsbPhyPowerAndVbus();
     otgReg(OTG_DCTL_OFF) |= DCTL_SDIS;
-    delayMs(80U);
+    delayMs(100U);
 
     otgReg(OTG_GRSTCTL_OFF) |= GRSTCTL_CSRST;
     uint32_t rstGuard = 0U;
@@ -943,12 +996,12 @@ void initXfireUsbHid() {
         ++rstGuard;
         nopDelay();
     }
-    delayMs(5U);
+    delayMs(10U);
 
     applyUsbPhyPowerAndVbus();
     otgReg(OTG_GUSBCFG_OFF) &= ~(GUSBCFG_TOCAL_MASK | (0xFU << 10));
     otgReg(OTG_GUSBCFG_OFF) |= (GUSBCFG_PHYSEL | GUSBCFG_TRDT_16BIT | GUSBCFG_FDMOD);
-    delayMs(25U);
+    delayMs(30U);
 
     otgReg(OTG_DCFG_OFF) = (otgReg(OTG_DCFG_OFF) & ~3U) | 3U;
 
@@ -1006,9 +1059,6 @@ void handleUsbInterrupt() {
         otgReg(OTG_GINTSTS_OFF) = GINT_ENUMDNE;
         otgReg(OTG_DIEPCTL0_OFF) = (otgReg(OTG_DIEPCTL0_OFF) & ~3U) | DIEPCTL_MPS0_64;
         armEp0OutSetup();
-        if (g_stage < 4U) {
-            g_stage = 4U;
-        }
     }
 
     uint32_t rxGuard = 0U;
@@ -1230,7 +1280,13 @@ int main(void) {
     configureGpio();
     indicateStageBlocking(1U);
 
-    g_stage = (g_sysClkHz == PLL_SYSCLK_HZ) ? 3U : 2U;
+    if (g_sysClkHz != PLL_SYSCLK_HZ) {
+        g_stage = 2U; // PLL failed completely
+    } else if (g_pllOnHse) {
+        g_stage = 4U; // 96 MHz SYSCLK / 48 MHz USB locked on 25 MHz HSE
+    } else {
+        g_stage = 3U; // 96 MHz SYSCLK / 48 MHz USB locked on HSI fallback
+    }
 
     initXfireUsbHid();
 
