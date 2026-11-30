@@ -13,14 +13,14 @@ extern "C" {
     void SystemInit(void);
     void Default_Handler(void);
 
-    void NMI_Handler(void)          __attribute__((weak, alias("Default_Handler")));
-    void HardFault_Handler(void)    __attribute__((weak, alias("Default_Handler")));
-    void MemManage_Handler(void)    __attribute__((weak, alias("Default_Handler")));
-    void BusFault_Handler(void)     __attribute__((weak, alias("Default_Handler")));
-    void UsageFault_Handler(void)   __attribute__((weak, alias("Default_Handler")));
-    void SVC_Handler(void)          __attribute__((weak, alias("Default_Handler")));
-    void DebugMon_Handler(void)     __attribute__((weak, alias("Default_Handler")));
-    void PendSV_Handler(void)       __attribute__((weak, alias("Default_Handler")));
+    void NMI_Handler(void)            __attribute__((weak, alias("Default_Handler")));
+    void HardFault_Handler(void)      __attribute__((weak, alias("Default_Handler")));
+    void MemManage_Handler(void)      __attribute__((weak, alias("Default_Handler")));
+    void BusFault_Handler(void)       __attribute__((weak, alias("Default_Handler")));
+    void UsageFault_Handler(void)     __attribute__((weak, alias("Default_Handler")));
+    void SVC_Handler(void)            __attribute__((weak, alias("Default_Handler")));
+    void DebugMon_Handler(void)       __attribute__((weak, alias("Default_Handler")));
+    void PendSV_Handler(void)         __attribute__((weak, alias("Default_Handler")));
     void SysTick_Handler(void);
     void OTG_FS_WKUP_IRQHandler(void) __attribute__((weak, alias("Default_Handler")));
     void OTG_FS_IRQHandler(void);
@@ -370,10 +370,10 @@ volatile bool     g_txBusy = false;
 volatile bool     g_hasPendingTx = false;
 volatile bool     g_hseReady = false;
 
-volatile uint8_t  g_stage = 3U;
+volatile uint8_t  g_stage = 2U;
 volatile uint32_t g_resetCount = 0U;
 
-uint8_t  g_blinkTarget = 3U;
+uint8_t  g_blinkTarget = 2U;
 uint8_t  g_blinkCount  = 0U;
 bool     g_blinkLedOn  = false;
 bool     g_blinkPause  = false;
@@ -501,7 +501,7 @@ void configureClockSafe() {
 
     if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) != RCC_CFGR_SWS_HSI) {
         rcc()->CFGR = (rcc()->CFGR & ~RCC_CFGR_SW_MASK) | RCC_CFGR_SW_HSI;
-        for (uint32_t wait = 0U; wait < 200000U; ++wait) {
+        for (uint32_t wait = 0U; wait < 500000U; ++wait) {
             if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) == RCC_CFGR_SWS_HSI) {
                 break;
             }
@@ -510,7 +510,7 @@ void configureClockSafe() {
     }
 
     rcc()->CR &= ~RCC_CR_PLLON;
-    for (uint32_t wait = 0U; wait < 100000U; ++wait) {
+    for (uint32_t wait = 0U; wait < 200000U; ++wait) {
         if ((rcc()->CR & RCC_CR_PLLRDY) == 0U) {
             break;
         }
@@ -519,7 +519,7 @@ void configureClockSafe() {
 
     bool useHse = false;
     rcc()->CR |= RCC_CR_HSEON;
-    for (uint32_t wait = 0U; wait < 300000U; ++wait) {
+    for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
         if ((rcc()->CR & RCC_CR_HSERDY) != 0U) {
             useHse = true;
             break;
@@ -548,7 +548,7 @@ void configureClockSafe() {
 
     rcc()->CR |= RCC_CR_PLLON;
     bool pllLocked = false;
-    for (uint32_t wait = 0U; wait < 300000U; ++wait) {
+    for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
         if ((rcc()->CR & RCC_CR_PLLRDY) != 0U) {
             pllLocked = true;
             break;
@@ -565,7 +565,7 @@ void configureClockSafe() {
     }
 
     rcc()->CFGR = (rcc()->CFGR & ~RCC_CFGR_SW_MASK) | RCC_CFGR_SW_PLL;
-    for (uint32_t wait = 0U; wait < 300000U; ++wait) {
+    for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
         if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) == RCC_CFGR_SWS_PLL) {
             g_sysClkHz = PLL_SYSCLK_HZ;
             break;
@@ -1229,7 +1229,7 @@ int main(void) {
     configureGpio();
     indicateStageBlocking(1U);
 
-    g_stage = g_hseReady ? 3U : 2U;
+    g_stage = (g_sysClkHz == PLL_SYSCLK_HZ) ? 3U : 2U;
 
     initXfireUsbHid();
 
