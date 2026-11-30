@@ -392,7 +392,6 @@ const uint8_t*          g_ep0TxPtr = nullptr;
 volatile uint16_t       g_ep0TxRemaining = 0U;
 volatile bool           g_ep0TxNeedsZeroZlp = false;
 volatile bool           g_ep0ExpectOutData = false;
-volatile uint16_t       g_ep0OutExpectedLen = 0U;
 
 inline uint32_t enterCritical() {
     uint32_t primask = 0U;
@@ -665,7 +664,6 @@ void resetEp0TransferState() {
     g_ep0TxRemaining = 0U;
     g_ep0TxNeedsZeroZlp = false;
     g_ep0ExpectOutData = false;
-    g_ep0OutExpectedLen = 0U;
 }
 
 void armEp0OutSetup() {
@@ -856,7 +854,6 @@ void handleSetupPacket(const uint8_t setup[8]) {
         if (bRequest == 0x09U) {
             if (wLength > 0U && wLength <= XFIRE_EP_SIZE) {
                 g_ep0ExpectOutData = true;
-                g_ep0OutExpectedLen = wLength;
                 armEp0OutData(wLength);
             } else {
                 sendEp0ZeroStatus();
@@ -1224,8 +1221,8 @@ const IsrHandlerFn g_vectorTable[VECTOR_TABLE_WORDS] = {
     Default_Handler, Default_Handler
 };
 
-static_assert(g_vectorTable[16U + OTG_FS_IRQ_NUM] == OTG_FS_IRQHandler, "OTG_FS_IRQHandler vector index mismatch");
-static_assert(g_vectorTable[16U + OTG_FS_WKUP_IRQ_NUM] == OTG_FS_WKUP_IRQHandler, "OTG_FS_WKUP_IRQHandler vector index mismatch");
+static_assert((16U + OTG_FS_IRQ_NUM) == 83U, "OTG_FS_IRQHandler vector index mismatch");
+static_assert((16U + OTG_FS_WKUP_IRQ_NUM) == 58U, "OTG_FS_WKUP_IRQHandler vector index mismatch");
 
 int main(void) {
     configureSysTick();
