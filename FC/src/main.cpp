@@ -13,15 +13,16 @@ extern "C" {
     void SystemInit(void);
     void Default_Handler(void);
 
-    void NMI_Handler(void)        __attribute__((weak, alias("Default_Handler")));
-    void HardFault_Handler(void)  __attribute__((weak, alias("Default_Handler")));
-    void MemManage_Handler(void)  __attribute__((weak, alias("Default_Handler")));
-    void BusFault_Handler(void)   __attribute__((weak, alias("Default_Handler")));
-    void UsageFault_Handler(void) __attribute__((weak, alias("Default_Handler")));
-    void SVC_Handler(void)        __attribute__((weak, alias("Default_Handler")));
-    void DebugMon_Handler(void)   __attribute__((weak, alias("Default_Handler")));
-    void PendSV_Handler(void)     __attribute__((weak, alias("Default_Handler")));
+    void NMI_Handler(void)          __attribute__((weak, alias("Default_Handler")));
+    void HardFault_Handler(void)    __attribute__((weak, alias("Default_Handler")));
+    void MemManage_Handler(void)    __attribute__((weak, alias("Default_Handler")));
+    void BusFault_Handler(void)     __attribute__((weak, alias("Default_Handler")));
+    void UsageFault_Handler(void)   __attribute__((weak, alias("Default_Handler")));
+    void SVC_Handler(void)          __attribute__((weak, alias("Default_Handler")));
+    void DebugMon_Handler(void)     __attribute__((weak, alias("Default_Handler")));
+    void PendSV_Handler(void)       __attribute__((weak, alias("Default_Handler")));
     void SysTick_Handler(void);
+    void OTG_FS_WKUP_IRQHandler(void) __attribute__((weak, alias("Default_Handler")));
     void OTG_FS_IRQHandler(void);
 }
 
@@ -29,8 +30,9 @@ int main(void);
 
 namespace {
 
-// Кварц на плате: 25.000 МГц
 constexpr uint32_t HSE_CRYSTAL_MHZ    = 25U;
+constexpr uint32_t HSI_CLOCK_HZ       = 16000000UL;
+constexpr uint32_t PLL_SYSCLK_HZ      = 96000000UL;
 
 constexpr uint32_t PERIPH_BASE_ADDR   = 0x40000000UL;
 constexpr uint32_t APB1PERIPH_BASE    = PERIPH_BASE_ADDR + 0x00000UL;
@@ -50,7 +52,9 @@ constexpr uint32_t SCB_VTOR_ADDR      = SCS_BASE_ADDR + 0x0D08UL;
 constexpr uint32_t SYSTICK_BASE_ADDR  = SCS_BASE_ADDR + 0x0010UL;
 constexpr uint32_t NVIC_BASE_ADDR     = SCS_BASE_ADDR + 0x0100UL;
 
-constexpr uint32_t OTG_FS_IRQ_NUM     = 67U;
+constexpr uint32_t OTG_FS_WKUP_IRQ_NUM = 42U;
+constexpr uint32_t OTG_FS_IRQ_NUM      = 67U;
+constexpr uint32_t VECTOR_TABLE_WORDS  = 16U + 86U;
 
 constexpr uint32_t OTG_GOTGCTL_OFF    = 0x0000UL;
 constexpr uint32_t OTG_GAHBCFG_OFF    = 0x0008UL;
@@ -116,19 +120,20 @@ constexpr uint32_t GCCFG_VBDEN        = (1U << 21);
 
 constexpr uint32_t DCTL_SDIS          = (1U << 1);
 
+constexpr uint32_t DIEPCTL_MPS0_64    = (0U << 0);
 constexpr uint32_t DIEPCTL_USBAEP     = (1U << 15);
 constexpr uint32_t DIEPCTL_EPTYP_INTR = (3U << 18);
 constexpr uint32_t DIEPCTL_STALL      = (1U << 21);
-constexpr uint32_t DIEPCTL_SD0PID     = (1U << 28);
-constexpr uint32_t DIEPCTL_SNAK       = (1U << 27);
 constexpr uint32_t DIEPCTL_CNAK       = (1U << 26);
+constexpr uint32_t DIEPCTL_SNAK       = (1U << 27);
+constexpr uint32_t DIEPCTL_SD0PID     = (1U << 28);
 constexpr uint32_t DIEPCTL_EPENA      = (1U << 31);
 
 constexpr uint32_t DOEPCTL_USBAEP     = (1U << 15);
 constexpr uint32_t DOEPCTL_EPTYP_INTR = (3U << 18);
 constexpr uint32_t DOEPCTL_STALL      = (1U << 21);
-constexpr uint32_t DOEPCTL_SD0PID     = (1U << 28);
 constexpr uint32_t DOEPCTL_CNAK       = (1U << 26);
+constexpr uint32_t DOEPCTL_SD0PID     = (1U << 28);
 constexpr uint32_t DOEPCTL_EPENA      = (1U << 31);
 
 constexpr uint32_t DIEPINT_XFRC       = (1U << 0);
@@ -238,6 +243,8 @@ constexpr uint32_t RCC_CFGR_PPRE1_DIV2    = (4U << 10);
 constexpr uint32_t RCC_CFGR_PPRE2_MASK    = (7U << 13);
 constexpr uint32_t RCC_CFGR_PPRE2_DIV1    = (0U << 13);
 
+constexpr uint32_t RCC_CIR_CLEAR_ALL      = 0x008B0000UL;
+
 constexpr uint32_t RCC_AHB1ENR_GPIOAEN    = (1U << 0);
 constexpr uint32_t RCC_AHB1ENR_GPIOCEN    = (1U << 2);
 constexpr uint32_t RCC_AHB2RSTR_OTGFSRST  = (1U << 7);
@@ -245,8 +252,11 @@ constexpr uint32_t RCC_AHB2ENR_OTGFSEN    = (1U << 7);
 constexpr uint32_t RCC_APB1ENR_PWREN      = (1U << 28);
 constexpr uint32_t RCC_APB2ENR_SYSCFGEN   = (1U << 14);
 
+constexpr uint32_t PWR_CR_VOS_MASK        = (3U << 14);
 constexpr uint32_t PWR_CR_VOS_SCALE1      = (3U << 14);
 
+constexpr uint32_t FLASH_ACR_LATENCY_MASK = (0xFU << 0);
+constexpr uint32_t FLASH_ACR_LATENCY_0WS  = (0U << 0);
 constexpr uint32_t FLASH_ACR_LATENCY_3WS  = (3U << 0);
 constexpr uint32_t FLASH_ACR_PRFTEN       = (1U << 8);
 constexpr uint32_t FLASH_ACR_ICEN         = (1U << 9);
@@ -353,17 +363,13 @@ constexpr uint8_t kConfigDesc[kConfigTotalLen] = {
 constexpr uint8_t kLangDesc[4] = { 4U, 0x03U, 0x09U, 0x04U };
 
 volatile uint32_t g_tickMs = 0U;
+volatile uint32_t g_sysClkHz = HSI_CLOCK_HZ;
 volatile bool     g_usbConfigured = false;
 volatile bool     g_hasNewRx = false;
 volatile bool     g_txBusy = false;
+volatile bool     g_hasPendingTx = false;
 volatile bool     g_hseReady = false;
 
-// 2 = HSE (25.000 МГц) не завелся, работа на HSI
-// 3 = получен 1-й USB Reset (HSE готов), но ENUMDNE / OEPINT / RXFLVL еще не было
-// 4 = поднят ENUMDNE (bit 13)
-// 5 = поднят OEPINT (bit 19) или RXFLVL или вызван handleSetupPacket
-// 6 = выполнен SET_CONFIGURATION или обмен по EP1
-// 7 = получено >= 2 USB Reset (повторный сброс шины)
 volatile uint8_t  g_stage = 3U;
 volatile uint32_t g_resetCount = 0U;
 
@@ -375,12 +381,18 @@ uint32_t g_blinkMarkMs = 0U;
 
 uint8_t  g_rxBuf[XFIRE_EP_SIZE] = {0};
 uint8_t  g_txBuf[XFIRE_EP_SIZE] = {0};
-uint8_t  g_ep0Buf[64] = {0};
+uint8_t  g_ep0OutBuf[XFIRE_EP_SIZE] = {0};
 uint8_t  g_strBuf[64] = {0};
-uint32_t g_pktCounter = 0U;
+volatile uint32_t g_pktCounter = 0U;
 
-uint8_t  g_pendingSetAddr = 0U;
-bool     g_hasPendingAddr = false;
+volatile uint8_t  g_pendingSetAddr = 0U;
+volatile bool     g_hasPendingAddr = false;
+
+const uint8_t*          g_ep0TxPtr = nullptr;
+volatile uint16_t       g_ep0TxRemaining = 0U;
+volatile bool           g_ep0TxNeedsZeroZlp = false;
+volatile bool           g_ep0ExpectOutData = false;
+volatile uint16_t       g_ep0OutExpectedLen = 0U;
 
 inline uint32_t enterCritical() {
     uint32_t primask = 0U;
@@ -406,7 +418,10 @@ inline void ledOff() {
 }
 
 uint32_t getTickMs() {
-    return g_tickMs;
+    const uint32_t primask = enterCritical();
+    const uint32_t now = g_tickMs;
+    exitCritical(primask);
+    return now;
 }
 
 void delayMs(uint32_t ms) {
@@ -427,7 +442,13 @@ void indicateStageBlocking(uint8_t pulses) {
 }
 
 void updateStageBlinkNonBlocking(uint32_t nowMs) {
-    const uint8_t curStage = g_stage;
+    uint8_t curStage = 0U;
+    {
+        const uint32_t primask = enterCritical();
+        curStage = g_stage;
+        exitCritical(primask);
+    }
+
     if (curStage != g_blinkTarget && !g_blinkLedOn && g_blinkCount == 0U) {
         g_blinkTarget = curStage;
         g_blinkPause = false;
@@ -438,7 +459,7 @@ void updateStageBlinkNonBlocking(uint32_t nowMs) {
         if ((nowMs - g_blinkMarkMs) >= SERIES_PAUSE_MS) {
             g_blinkPause = false;
             g_blinkCount = 0U;
-            g_blinkTarget = g_stage;
+            g_blinkTarget = curStage;
             g_blinkMarkMs = nowMs;
         }
         return;
@@ -473,13 +494,14 @@ void applyUsbPhyPowerAndVbus() {
 }
 
 void configureClockSafe() {
+    rcc()->CIR = 0U;
+
     rcc()->APB1ENR |= RCC_APB1ENR_PWREN;
     (void)rcc()->APB1ENR;
-    pwr()->CR |= PWR_CR_VOS_SCALE1;
+    pwr()->CR = (pwr()->CR & ~PWR_CR_VOS_MASK) | PWR_CR_VOS_SCALE1;
 
     if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) != RCC_CFGR_SWS_HSI) {
-        rcc()->CFGR &= ~RCC_CFGR_SW_MASK;
-        rcc()->CFGR |= RCC_CFGR_SW_HSI;
+        rcc()->CFGR = (rcc()->CFGR & ~RCC_CFGR_SW_MASK) | RCC_CFGR_SW_HSI;
         for (uint32_t wait = 0U; wait < 200000U; ++wait) {
             if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) == RCC_CFGR_SWS_HSI) {
                 break;
@@ -507,9 +529,13 @@ void configureClockSafe() {
     }
     g_hseReady = useHse;
 
-    if (useHse) {
-        const uint32_t pllm = (HSE_CRYSTAL_MHZ == 8U) ? 8U : 25U;
-        rcc()->PLLCFGR = (pllm << RCC_PLLCFGR_PLLM_Pos) |
+    flash()->ACR = FLASH_ACR_ICEN | FLASH_ACR_DCEN | FLASH_ACR_PRFTEN | FLASH_ACR_LATENCY_3WS;
+
+    rcc()->CFGR &= ~(RCC_CFGR_HPRE_MASK | RCC_CFGR_PPRE1_MASK | RCC_CFGR_PPRE2_MASK);
+    rcc()->CFGR |= (RCC_CFGR_HPRE_DIV1 | RCC_CFGR_PPRE1_DIV2 | RCC_CFGR_PPRE2_DIV1);
+
+    if (useHse && HSE_CRYSTAL_MHZ >= 2U && HSE_CRYSTAL_MHZ <= 63U) {
+        rcc()->PLLCFGR = (HSE_CRYSTAL_MHZ << RCC_PLLCFGR_PLLM_Pos) |
                          (192U << RCC_PLLCFGR_PLLN_Pos) |
                          (0U << RCC_PLLCFGR_PLLP_Pos) |
                          RCC_PLLCFGR_PLLSRC_HSE |
@@ -520,11 +546,6 @@ void configureClockSafe() {
                          (0U << RCC_PLLCFGR_PLLP_Pos) |
                          (4U << RCC_PLLCFGR_PLLQ_Pos);
     }
-
-    flash()->ACR = FLASH_ACR_ICEN | FLASH_ACR_DCEN | FLASH_ACR_PRFTEN | FLASH_ACR_LATENCY_3WS;
-
-    rcc()->CFGR &= ~(RCC_CFGR_HPRE_MASK | RCC_CFGR_PPRE1_MASK | RCC_CFGR_PPRE2_MASK);
-    rcc()->CFGR |= (RCC_CFGR_HPRE_DIV1 | RCC_CFGR_PPRE1_DIV2 | RCC_CFGR_PPRE2_DIV1);
 
     rcc()->CR |= RCC_CR_PLLON;
     bool pllLocked = false;
@@ -537,21 +558,29 @@ void configureClockSafe() {
     }
 
     if (!pllLocked) {
+        flash()->ACR = (flash()->ACR & ~FLASH_ACR_LATENCY_MASK) | FLASH_ACR_LATENCY_0WS;
+        rcc()->CFGR &= ~(RCC_CFGR_HPRE_MASK | RCC_CFGR_PPRE1_MASK | RCC_CFGR_PPRE2_MASK);
+        g_sysClkHz = HSI_CLOCK_HZ;
+        rcc()->CIR = RCC_CIR_CLEAR_ALL;
         return;
     }
 
-    rcc()->CFGR &= ~RCC_CFGR_SW_MASK;
-    rcc()->CFGR |= RCC_CFGR_SW_PLL;
+    rcc()->CFGR = (rcc()->CFGR & ~RCC_CFGR_SW_MASK) | RCC_CFGR_SW_PLL;
     for (uint32_t wait = 0U; wait < 300000U; ++wait) {
         if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) == RCC_CFGR_SWS_PLL) {
+            g_sysClkHz = PLL_SYSCLK_HZ;
             break;
         }
         nopDelay();
     }
+
+    rcc()->CIR = RCC_CIR_CLEAR_ALL;
 }
 
-void configureSysTick96Mhz() {
-    sysTick()->LOAD = (96000000U / 1000U) - 1U;
+void configureSysTick() {
+    const uint32_t reload = (g_sysClkHz / 1000U) - 1U;
+    sysTick()->CTRL = 0U;
+    sysTick()->LOAD = reload;
     sysTick()->VAL  = 0U;
     sysTick()->CTRL = SYSTICK_CTRL_CLKSOURCE |
                       SYSTICK_CTRL_TICKINT   |
@@ -631,15 +660,31 @@ void flushRxFifo() {
     }
 }
 
+void resetEp0TransferState() {
+    g_ep0TxPtr = nullptr;
+    g_ep0TxRemaining = 0U;
+    g_ep0TxNeedsZeroZlp = false;
+    g_ep0ExpectOutData = false;
+    g_ep0OutExpectedLen = 0U;
+}
+
 void armEp0OutSetup() {
     otgReg(OTG_DOEPCTL0_OFF) &= ~DOEPCTL_STALL;
     otgReg(OTG_DOEPTSIZ0_OFF) = (3U << 29) | (1U << 19) | 8U;
-    otgReg(OTG_DOEPCTL0_OFF)  = DOEPCTL_EPENA | DOEPCTL_CNAK;
+    otgReg(OTG_DOEPCTL0_OFF) |= (DOEPCTL_EPENA | DOEPCTL_CNAK);
+}
+
+void armEp0OutData(uint16_t len) {
+    const uint16_t n = (len > XFIRE_EP_SIZE) ? XFIRE_EP_SIZE : len;
+    otgReg(OTG_DOEPCTL0_OFF) &= ~DOEPCTL_STALL;
+    otgReg(OTG_DOEPTSIZ0_OFF) = (1U << 19) | n;
+    otgReg(OTG_DOEPCTL0_OFF) |= (DOEPCTL_EPENA | DOEPCTL_CNAK);
 }
 
 void armEp1Out64(bool forceData0) {
     otgReg(OTG_DOEPTSIZ1_OFF) = (1U << 19) | XFIRE_EP_SIZE;
-    uint32_t ctl = DOEPCTL_USBAEP | DOEPCTL_EPTYP_INTR |
+    uint32_t ctl = (otgReg(OTG_DOEPCTL1_OFF) & ~0x7FFU) |
+                   DOEPCTL_USBAEP | DOEPCTL_EPTYP_INTR |
                    DOEPCTL_CNAK | DOEPCTL_EPENA | XFIRE_EP_SIZE;
     if (forceData0) {
         ctl |= DOEPCTL_SD0PID;
@@ -647,27 +692,43 @@ void armEp1Out64(bool forceData0) {
     otgReg(OTG_DOEPCTL1_OFF) = ctl;
 }
 
-void sendEp0In(const uint8_t* data, uint16_t len, uint16_t reqLen) {
-    const uint16_t total = (len < reqLen) ? len : reqLen;
-    if (total > sizeof(g_ep0Buf)) {
-        return;
-    }
-    if (total > 0U) {
-        memcpy(g_ep0Buf, data, total);
-    }
-    otgReg(OTG_DIEPCTL0_OFF) &= ~DIEPCTL_STALL;
-    const uint32_t pktCnt = (total == 0U) ? 1U : ((total + 63U) / 64U);
-    otgReg(OTG_DIEPTSIZ0_OFF) = (pktCnt << 19) | total;
-    otgReg(OTG_DIEPCTL0_OFF)  = DIEPCTL_CNAK | DIEPCTL_EPENA;
-    if (total > 0U) {
-        writeFifo(0U, g_ep0Buf, total);
+void startEp0Chunk() {
+    const uint16_t rem = g_ep0TxRemaining;
+    if (rem > 0U && g_ep0TxPtr != nullptr) {
+        const uint16_t chunk = (rem > XFIRE_EP_SIZE) ? XFIRE_EP_SIZE : rem;
+        otgReg(OTG_DIEPCTL0_OFF) = (otgReg(OTG_DIEPCTL0_OFF) & ~(DIEPCTL_STALL | 3U)) |
+                                   DIEPCTL_MPS0_64 | DIEPCTL_CNAK | DIEPCTL_EPENA;
+        otgReg(OTG_DIEPTSIZ0_OFF) = (1U << 19) | chunk;
+        writeFifo(0U, g_ep0TxPtr, chunk);
+        g_ep0TxPtr += chunk;
+        g_ep0TxRemaining = static_cast<uint16_t>(rem - chunk);
+    } else if (g_ep0TxNeedsZeroZlp) {
+        g_ep0TxNeedsZeroZlp = false;
+        otgReg(OTG_DIEPCTL0_OFF) = (otgReg(OTG_DIEPCTL0_OFF) & ~(DIEPCTL_STALL | 3U)) |
+                                   DIEPCTL_MPS0_64 | DIEPCTL_CNAK | DIEPCTL_EPENA;
+        otgReg(OTG_DIEPTSIZ0_OFF) = (1U << 19) | 0U;
     }
 }
 
+void sendEp0In(const uint8_t* data, uint16_t len, uint16_t reqLen) {
+    const uint16_t total = (len < reqLen) ? len : reqLen;
+    g_ep0TxPtr = data;
+    g_ep0TxRemaining = total;
+    g_ep0TxNeedsZeroZlp = (total > 0U) && ((total % XFIRE_EP_SIZE) == 0U) && (reqLen > total);
+    startEp0Chunk();
+}
+
 void sendEp0ZeroStatus() {
-    otgReg(OTG_DIEPCTL0_OFF) &= ~DIEPCTL_STALL;
+    resetEp0TransferState();
+    otgReg(OTG_DIEPCTL0_OFF) = (otgReg(OTG_DIEPCTL0_OFF) & ~(DIEPCTL_STALL | 3U)) |
+                               DIEPCTL_MPS0_64 | DIEPCTL_CNAK | DIEPCTL_EPENA;
     otgReg(OTG_DIEPTSIZ0_OFF) = (1U << 19) | 0U;
-    otgReg(OTG_DIEPCTL0_OFF)  = DIEPCTL_CNAK | DIEPCTL_EPENA;
+}
+
+void stallEp0() {
+    resetEp0TransferState();
+    otgReg(OTG_DIEPCTL0_OFF) |= DIEPCTL_STALL;
+    otgReg(OTG_DOEPCTL0_OFF) |= DOEPCTL_STALL;
 }
 
 const uint8_t* buildStringDesc(uint8_t index, uint16_t& outLen) {
@@ -707,60 +768,112 @@ void handleSetupPacket(const uint8_t setup[8]) {
     const uint16_t wLength       = static_cast<uint16_t>(setup[6]) | (static_cast<uint16_t>(setup[7]) << 8);
 
     (void)wIndex;
+    resetEp0TransferState();
 
     if (g_stage < 5U) {
         g_stage = 5U;
     }
 
-    if (bRequest == 0x05U) {
-        g_pendingSetAddr = static_cast<uint8_t>(wValue & 0x7FU);
-        g_hasPendingAddr = true;
-        sendEp0ZeroStatus();
-        return;
-    }
+    const uint8_t reqType = bmRequestType & 0x60U;
 
-    if (bRequest == 0x06U) {
-        const uint8_t descType  = static_cast<uint8_t>((wValue >> 8) & 0xFFU);
-        const uint8_t descIndex = static_cast<uint8_t>(wValue & 0xFFU);
-
-        if (descType == 0x01U) {
-            sendEp0In(kDeviceDesc, sizeof(kDeviceDesc), wLength);
+    if (reqType == 0x00U) {
+        if (bRequest == 0x00U) {
+            static const uint8_t statusResp[2] = {0x00U, 0x00U};
+            sendEp0In(statusResp, sizeof(statusResp), wLength);
             return;
         }
-        if (descType == 0x02U) {
-            sendEp0In(kConfigDesc, sizeof(kConfigDesc), wLength);
+        if (bRequest == 0x05U) {
+            g_pendingSetAddr = static_cast<uint8_t>(wValue & 0x7FU);
+            g_hasPendingAddr = true;
+            sendEp0ZeroStatus();
             return;
         }
-        if (descType == 0x03U) {
-            uint16_t slen = 0U;
-            const uint8_t* sptr = buildStringDesc(descIndex, slen);
-            if (sptr != nullptr) {
-                sendEp0In(sptr, slen, wLength);
+        if (bRequest == 0x06U) {
+            const uint8_t descType  = static_cast<uint8_t>((wValue >> 8) & 0xFFU);
+            const uint8_t descIndex = static_cast<uint8_t>(wValue & 0xFFU);
+
+            if (descType == 0x01U) {
+                sendEp0In(kDeviceDesc, sizeof(kDeviceDesc), wLength);
                 return;
             }
-        }
-        if (descType == 0x22U) {
-            sendEp0In(kXfireHidReportDesc, kHidReportDescLen, wLength);
+            if (descType == 0x02U) {
+                sendEp0In(kConfigDesc, sizeof(kConfigDesc), wLength);
+                return;
+            }
+            if (descType == 0x03U) {
+                uint16_t slen = 0U;
+                const uint8_t* sptr = buildStringDesc(descIndex, slen);
+                if (sptr != nullptr) {
+                    sendEp0In(sptr, slen, wLength);
+                    return;
+                }
+                stallEp0();
+                return;
+            }
+            if (descType == 0x22U) {
+                sendEp0In(kXfireHidReportDesc, kHidReportDescLen, wLength);
+                return;
+            }
+            stallEp0();
             return;
         }
-    }
-
-    if (bRequest == 0x09U) {
-        g_usbConfigured = (wValue != 0U);
-        g_txBusy = false;
-        g_stage = g_usbConfigured ? 6U : 5U;
-        otgReg(OTG_DIEPCTL1_OFF) = DIEPCTL_USBAEP | DIEPCTL_EPTYP_INTR | DIEPCTL_SD0PID | DIEPCTL_SNAK | XFIRE_EP_SIZE;
-        armEp1Out64(true);
-        sendEp0ZeroStatus();
+        if (bRequest == 0x08U) {
+            const uint8_t cfgVal = g_usbConfigured ? 1U : 0U;
+            sendEp0In(&cfgVal, 1U, wLength);
+            return;
+        }
+        if (bRequest == 0x09U) {
+            g_usbConfigured = ((wValue & 0xFFU) != 0U);
+            g_txBusy = false;
+            g_hasPendingTx = false;
+            if (g_usbConfigured) {
+                g_stage = 6U;
+                otgReg(OTG_DIEPCTL1_OFF) = DIEPCTL_USBAEP | DIEPCTL_EPTYP_INTR |
+                                             DIEPCTL_SD0PID | DIEPCTL_SNAK | XFIRE_EP_SIZE;
+                armEp1Out64(true);
+            } else {
+                g_stage = 5U;
+                otgReg(OTG_DIEPCTL1_OFF) = 0U;
+                otgReg(OTG_DOEPCTL1_OFF) = 0U;
+            }
+            sendEp0ZeroStatus();
+            return;
+        }
+        if (bRequest == 0x0AU) {
+            const uint8_t altSetting = 0U;
+            sendEp0In(&altSetting, 1U, wLength);
+            return;
+        }
+        stallEp0();
         return;
     }
 
-    if ((bmRequestType & 0x60U) == 0x20U && bRequest == 0x0AU) {
-        sendEp0ZeroStatus();
+    if (reqType == 0x20U) {
+        if (bRequest == 0x0AU) {
+            sendEp0ZeroStatus();
+            return;
+        }
+        if (bRequest == 0x09U) {
+            if (wLength > 0U && wLength <= XFIRE_EP_SIZE) {
+                g_ep0ExpectOutData = true;
+                g_ep0OutExpectedLen = wLength;
+                armEp0OutData(wLength);
+            } else {
+                sendEp0ZeroStatus();
+            }
+            return;
+        }
+        if (bRequest == 0x01U || bRequest == 0x02U) {
+            static const uint8_t zeroResp[4] = {0};
+            const uint16_t respLen = (wLength < sizeof(zeroResp)) ? wLength : static_cast<uint16_t>(sizeof(zeroResp));
+            sendEp0In(zeroResp, respLen, wLength);
+            return;
+        }
+        stallEp0();
         return;
     }
 
-    sendEp0ZeroStatus();
+    stallEp0();
 }
 
 void onUsbReset() {
@@ -768,7 +881,12 @@ void onUsbReset() {
     g_pendingSetAddr = 0U;
     g_hasPendingAddr = false;
     g_txBusy = false;
+    g_hasPendingTx = false;
     g_hasNewRx = false;
+    resetEp0TransferState();
+
+    otgReg(OTG_DIEPCTL1_OFF) = 0U;
+    otgReg(OTG_DOEPCTL1_OFF) = 0U;
 
     ++g_resetCount;
     if (g_stage == 2U || g_stage == 3U || g_stage == 7U) {
@@ -788,7 +906,7 @@ void onUsbReset() {
     otgReg(OTG_DOEPINT1_OFF) = 0xFFU;
 
     otgReg(OTG_DCFG_OFF) = (otgReg(OTG_DCFG_OFF) & ~((0x7FU << 4) | 3U)) | 3U;
-    otgReg(OTG_DIEPCTL0_OFF) &= ~3U;
+    otgReg(OTG_DIEPCTL0_OFF) = (otgReg(OTG_DIEPCTL0_OFF) & ~3U) | DIEPCTL_MPS0_64;
 
     otgReg(OTG_GRXFSIZ_OFF)  = 128U;
     otgReg(OTG_DIEPTXF0_OFF) = (32U << 16) | 128U;
@@ -803,6 +921,7 @@ void onUsbReset() {
 
 void initXfireUsbHid() {
     nvic()->ICER[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
+    nvic()->ICPR[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
 
     rcc()->APB2ENR |= RCC_APB2ENR_SYSCFGEN;
     (void)rcc()->APB2ENR;
@@ -816,7 +935,6 @@ void initXfireUsbHid() {
     rcc()->AHB2ENR |= RCC_AHB2ENR_OTGFSEN;
     (void)rcc()->AHB2ENR;
 
-    // Включаем питание PHY до CSRST согласно последовательности OTG_FS
     applyUsbPhyPowerAndVbus();
     otgReg(OTG_DCTL_OFF) |= DCTL_SDIS;
     delayMs(80U);
@@ -841,49 +959,54 @@ void initXfireUsbHid() {
                               GINT_IEPINT | GINT_OEPINT | GINT_USBSUSP | GINT_WKUPIINT;
     otgReg(OTG_GAHBCFG_OFF) |= (GAHBCFG_GINTMSK | GAHBCFG_TXFELVL);
 
+    nvic()->IP[OTG_FS_IRQ_NUM] = (5U << 4);
+    nvic()->ISER[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
+
     otgReg(OTG_DCTL_OFF) &= ~DCTL_SDIS;
 }
 
-void sendXfireInPacket(const uint8_t pkt[XFIRE_EP_SIZE]) {
-    if (!g_usbConfigured || g_txBusy) {
-        return;
+bool tryFlushPendingTxUnlocked() {
+    if (!g_usbConfigured || g_txBusy || !g_hasPendingTx) {
+        return false;
     }
     g_txBusy = true;
+    g_hasPendingTx = false;
     otgReg(OTG_DIEPTSIZ1_OFF) = (1U << 19) | XFIRE_EP_SIZE;
-    otgReg(OTG_DIEPCTL1_OFF)  = DIEPCTL_USBAEP | DIEPCTL_EPTYP_INTR |
+    otgReg(OTG_DIEPCTL1_OFF)  = (otgReg(OTG_DIEPCTL1_OFF) & ~0x7FFU) |
+                                 DIEPCTL_USBAEP | DIEPCTL_EPTYP_INTR |
                                  DIEPCTL_CNAK | DIEPCTL_EPENA | XFIRE_EP_SIZE;
-    writeFifo(1U, pkt, XFIRE_EP_SIZE);
+    writeFifo(1U, g_txBuf, XFIRE_EP_SIZE);
+    return true;
 }
 
-void buildResponsePacket(const uint8_t inData[XFIRE_EP_SIZE], uint8_t outData[XFIRE_EP_SIZE]) {
+void buildResponsePacket(const uint8_t inData[XFIRE_EP_SIZE], uint8_t outData[XFIRE_EP_SIZE], uint32_t seq) {
     memset(outData, 0, XFIRE_EP_SIZE);
     outData[0] = static_cast<uint8_t>('X');
     outData[1] = static_cast<uint8_t>('F');
-    outData[2] = static_cast<uint8_t>((g_pktCounter >> 24) & 0xFFU);
-    outData[3] = static_cast<uint8_t>((g_pktCounter >> 16) & 0xFFU);
-    outData[4] = static_cast<uint8_t>((g_pktCounter >> 8) & 0xFFU);
-    outData[5] = static_cast<uint8_t>(g_pktCounter & 0xFFU);
+    outData[2] = static_cast<uint8_t>((seq >> 24) & 0xFFU);
+    outData[3] = static_cast<uint8_t>((seq >> 16) & 0xFFU);
+    outData[4] = static_cast<uint8_t>((seq >> 8) & 0xFFU);
+    outData[5] = static_cast<uint8_t>(seq & 0xFFU);
 
     for (size_t i = 6U; i < XFIRE_EP_SIZE; ++i) {
         outData[i] = static_cast<uint8_t>(inData[i] ^ 0xA5U);
     }
-    ++g_pktCounter;
 }
 
-void pollUsbEventsUnlocked() {
+void handleUsbInterrupt() {
     applyUsbPhyPowerAndVbus();
 
-    uint32_t gintsts = otgReg(OTG_GINTSTS_OFF);
+    uint32_t gintsts = otgReg(OTG_GINTSTS_OFF) & otgReg(OTG_GINTMSK_OFF);
 
     if ((gintsts & GINT_USBRST) != 0U) {
         otgReg(OTG_GINTSTS_OFF) = GINT_USBRST;
         onUsbReset();
     }
 
-    gintsts = otgReg(OTG_GINTSTS_OFF);
+    gintsts = otgReg(OTG_GINTSTS_OFF) & otgReg(OTG_GINTMSK_OFF);
     if ((gintsts & GINT_ENUMDNE) != 0U) {
         otgReg(OTG_GINTSTS_OFF) = GINT_ENUMDNE;
-        otgReg(OTG_DIEPCTL0_OFF) &= ~3U;
+        otgReg(OTG_DIEPCTL0_OFF) = (otgReg(OTG_DIEPCTL0_OFF) & ~3U) | DIEPCTL_MPS0_64;
         armEp0OutSetup();
         if (g_stage < 4U) {
             g_stage = 4U;
@@ -891,7 +1014,7 @@ void pollUsbEventsUnlocked() {
     }
 
     uint32_t rxGuard = 0U;
-    while ((otgReg(OTG_GINTSTS_OFF) & GINT_RXFLVL) != 0U && rxGuard < 32U) {
+    while (((otgReg(OTG_GINTSTS_OFF) & otgReg(OTG_GINTMSK_OFF) & GINT_RXFLVL) != 0U) && rxGuard < 32U) {
         ++rxGuard;
         if (g_stage < 5U) {
             g_stage = 5U;
@@ -908,9 +1031,25 @@ void pollUsbEventsUnlocked() {
         } else if (pktsts == 0x2U && bcnt > 0U) {
             if (epnum == 1U) {
                 const uint16_t n = (bcnt < XFIRE_EP_SIZE) ? bcnt : XFIRE_EP_SIZE;
-                memset(g_rxBuf, 0, XFIRE_EP_SIZE);
-                readFifoWords(g_rxBuf, n);
-                g_hasNewRx = true;
+                if (!g_hasNewRx) {
+                    memset(g_rxBuf, 0, XFIRE_EP_SIZE);
+                    readFifoWords(g_rxBuf, n);
+                    g_hasNewRx = true;
+                } else {
+                    uint8_t discard[XFIRE_EP_SIZE];
+                    readFifoWords(discard, n);
+                }
+            } else if (epnum == 0U && g_ep0ExpectOutData) {
+                const uint16_t n = (bcnt < sizeof(g_ep0OutBuf)) ? bcnt : static_cast<uint16_t>(sizeof(g_ep0OutBuf));
+                memset(g_ep0OutBuf, 0, sizeof(g_ep0OutBuf));
+                readFifoWords(g_ep0OutBuf, n);
+                if (!g_hasNewRx) {
+                    memset(g_rxBuf, 0, XFIRE_EP_SIZE);
+                    memcpy(g_rxBuf, g_ep0OutBuf, (n < XFIRE_EP_SIZE) ? n : XFIRE_EP_SIZE);
+                    g_hasNewRx = true;
+                }
+                g_ep0ExpectOutData = false;
+                sendEp0ZeroStatus();
             } else {
                 uint8_t dummy[64];
                 readFifoWords(dummy, (bcnt < sizeof(dummy)) ? bcnt : sizeof(dummy));
@@ -918,19 +1057,23 @@ void pollUsbEventsUnlocked() {
         }
     }
 
-    gintsts = otgReg(OTG_GINTSTS_OFF);
+    gintsts = otgReg(OTG_GINTSTS_OFF) & otgReg(OTG_GINTMSK_OFF);
     if ((gintsts & GINT_IEPINT) != 0U) {
-        const uint32_t daint = otgReg(OTG_DAINT_OFF);
+        const uint32_t daint = otgReg(OTG_DAINT_OFF) & otgReg(OTG_DAINTMSK_OFF);
         if ((daint & (1U << 0)) != 0U) {
             const uint32_t ep0int = otgReg(OTG_DIEPINT0_OFF);
             otgReg(OTG_DIEPINT0_OFF) = ep0int;
             if ((ep0int & DIEPINT_XFRC) != 0U) {
-                if (g_hasPendingAddr) {
-                    g_hasPendingAddr = false;
-                    otgReg(OTG_DCFG_OFF) &= ~(0x7FU << 4);
-                    otgReg(OTG_DCFG_OFF) |= (static_cast<uint32_t>(g_pendingSetAddr) << 4);
+                if (g_ep0TxRemaining > 0U || g_ep0TxNeedsZeroZlp) {
+                    startEp0Chunk();
+                } else {
+                    if (g_hasPendingAddr) {
+                        g_hasPendingAddr = false;
+                        otgReg(OTG_DCFG_OFF) &= ~(0x7FU << 4);
+                        otgReg(OTG_DCFG_OFF) |= (static_cast<uint32_t>(g_pendingSetAddr) << 4);
+                    }
+                    armEp0OutSetup();
                 }
-                armEp0OutSetup();
             }
         }
         if ((daint & (1U << 1)) != 0U) {
@@ -938,20 +1081,22 @@ void pollUsbEventsUnlocked() {
             otgReg(OTG_DIEPINT1_OFF) = ep1int;
             if ((ep1int & DIEPINT_XFRC) != 0U) {
                 g_txBusy = false;
+                (void)tryFlushPendingTxUnlocked();
             }
         }
     }
 
-    gintsts = otgReg(OTG_GINTSTS_OFF);
+    gintsts = otgReg(OTG_GINTSTS_OFF) & otgReg(OTG_GINTMSK_OFF);
     if ((gintsts & GINT_OEPINT) != 0U) {
         if (g_stage < 5U) {
             g_stage = 5U;
         }
-        const uint32_t daint = otgReg(OTG_DAINT_OFF);
+        const uint32_t daint = otgReg(OTG_DAINT_OFF) & otgReg(OTG_DAINTMSK_OFF);
         if ((daint & (1U << 16)) != 0U) {
             const uint32_t doep0 = otgReg(OTG_DOEPINT0_OFF);
             otgReg(OTG_DOEPINT0_OFF) = doep0;
             if ((doep0 & DOEPINT_STUP) != 0U) {
+                resetEp0TransferState();
                 armEp0OutSetup();
             }
         }
@@ -964,16 +1109,10 @@ void pollUsbEventsUnlocked() {
         }
     }
 
-    gintsts = otgReg(OTG_GINTSTS_OFF);
+    gintsts = otgReg(OTG_GINTSTS_OFF) & otgReg(OTG_GINTMSK_OFF);
     if ((gintsts & (GINT_USBSUSP | GINT_WKUPIINT)) != 0U) {
         otgReg(OTG_GINTSTS_OFF) = (gintsts & (GINT_USBSUSP | GINT_WKUPIINT));
     }
-}
-
-void pollUsbEvents() {
-    const uint32_t primask = enterCritical();
-    pollUsbEventsUnlocked();
-    exitCritical(primask);
 }
 
 } // namespace
@@ -999,6 +1138,7 @@ extern "C" __attribute__((naked, noreturn)) void Reset_Handler(void) {
         ".syntax unified\n"
         ".thumb\n"
         "ldr sp, =_estack\n"
+        "bl SystemInit\n"
         "ldr r0, =_sdata\n"
         "ldr r1, =_edata\n"
         "ldr r2, =_sidata\n"
@@ -1018,7 +1158,6 @@ extern "C" __attribute__((naked, noreturn)) void Reset_Handler(void) {
         "str r2, [r0], #4\n"
         "b 3b\n"
         "4:\n"
-        "bl SystemInit\n"
         "bl main\n"
         "5:\n"
         "b 5b\n"
@@ -1041,12 +1180,13 @@ extern "C" void SysTick_Handler(void) {
 }
 
 extern "C" void OTG_FS_IRQHandler(void) {
+    handleUsbInterrupt();
 }
 
 using IsrHandlerFn = void (*)(void);
 
 extern "C" __attribute__((section(".isr_vector"), aligned(4), used))
-const IsrHandlerFn g_vectorTable[102] = {
+const IsrHandlerFn g_vectorTable[VECTOR_TABLE_WORDS] = {
     reinterpret_cast<IsrHandlerFn>(&_estack),
     Reset_Handler,
     NMI_Handler,
@@ -1070,10 +1210,13 @@ const IsrHandlerFn g_vectorTable[102] = {
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, OTG_FS_WKUP_IRQHandler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
-    Default_Handler, Default_Handler, Default_Handler,
-    OTG_FS_IRQHandler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    Default_Handler, Default_Handler, Default_Handler, OTG_FS_IRQHandler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
@@ -1081,12 +1224,14 @@ const IsrHandlerFn g_vectorTable[102] = {
     Default_Handler, Default_Handler
 };
 
+static_assert(g_vectorTable[16U + OTG_FS_IRQ_NUM] == OTG_FS_IRQHandler, "OTG_FS_IRQHandler vector index mismatch");
+static_assert(g_vectorTable[16U + OTG_FS_WKUP_IRQ_NUM] == OTG_FS_WKUP_IRQHandler, "OTG_FS_WKUP_IRQHandler vector index mismatch");
+
 int main(void) {
-    configureSysTick96Mhz();
+    configureSysTick();
     configureGpio();
     indicateStageBlocking(1U);
 
-    configureClockSafe();
     g_stage = g_hseReady ? 3U : 2U;
 
     initXfireUsbHid();
@@ -1099,19 +1244,28 @@ int main(void) {
     g_blinkMarkMs = t0;
 
     while (true) {
-        pollUsbEvents();
         updateStageBlinkNonBlocking(getTickMs());
 
-        if (g_hasNewRx) {
+        bool haveRx = false;
+        uint8_t localRx[XFIRE_EP_SIZE] = {0};
+        {
             const uint32_t primask = enterCritical();
-            uint8_t localRx[XFIRE_EP_SIZE];
-            memcpy(localRx, g_rxBuf, XFIRE_EP_SIZE);
-            g_hasNewRx = false;
+            if (g_hasNewRx) {
+                memcpy(localRx, g_rxBuf, XFIRE_EP_SIZE);
+                g_hasNewRx = false;
+                haveRx = true;
+            }
             exitCritical(primask);
+        }
 
-            buildResponsePacket(localRx, g_txBuf);
-            sendXfireInPacket(g_txBuf);
-            g_stage = 6U;
+        if (haveRx) {
+            const uint32_t primask = enterCritical();
+            const uint32_t seq = g_pktCounter;
+            ++g_pktCounter;
+            buildResponsePacket(localRx, g_txBuf, seq);
+            g_hasPendingTx = true;
+            (void)tryFlushPendingTxUnlocked();
+            exitCritical(primask);
         }
     }
 }
