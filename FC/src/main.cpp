@@ -41,8 +41,8 @@ constexpr uint32_t VCO_TARGET_HZ      = 192000000UL;
 constexpr bool     ENABLE_PA9_VBUS_SENSE = false;
 
 constexpr uint32_t HSI_READY_TIMEOUT  = 1000000UL;
-constexpr uint32_t HSE_READY_TIMEOUT  = 2000000UL;
-constexpr uint32_t PLL_READY_TIMEOUT  = 4000000UL;
+constexpr uint32_t HSE_READY_TIMEOUT  = 15000000UL;
+constexpr uint32_t PLL_READY_TIMEOUT  = 10000000UL;
 constexpr uint32_t SW_PLL_TIMEOUT     = 2000000UL;
 
 constexpr uint32_t PERIPH_BASE_ADDR   = 0x40000000UL;
@@ -244,6 +244,7 @@ constexpr uint32_t RCC_CR_HSIRDY          = (1U << 1);
 constexpr uint32_t RCC_CR_HSEON           = (1U << 16);
 constexpr uint32_t RCC_CR_HSERDY          = (1U << 17);
 constexpr uint32_t RCC_CR_HSEBYP          = (1U << 18);
+constexpr uint32_t RCC_CR_CSSON           = (1U << 19);
 constexpr uint32_t RCC_CR_PLLON           = (1U << 24);
 constexpr uint32_t RCC_CR_PLLRDY          = (1U << 25);
 
@@ -398,6 +399,7 @@ volatile uint32_t g_sysClkHz = HSI_CLOCK_HZ;
 volatile uint32_t g_usbClkHz = 0U;
 volatile bool     g_pll48Locked = false;
 volatile uint32_t g_pllWaitCycles = 0U;
+volatile uint8_t  g_clockFailReason = 0U; // 0 = ОК, 1 = нет HSERDY, 2 = нет PLLRDY, 3 = нет SWS_PLL
 
 volatile uint32_t g_sofCount = 0U;
 volatile uint32_t g_lastSofMs = 0U;
@@ -417,8 +419,9 @@ volatile bool     g_txBusy = false;
 volatile bool     g_hasPendingTx = false;
 
 // Коды стадий/диагностики (число импульсов):
-// 2 = PLL не залочился (HSI 16 МГц), 3 = HSE -> 48MHz ОК, 4 = SOF идет,
-// 5 = SETUP/DATA, 6 = CONFIGURED, 8 = ошибка инициализации OTG_FS, 9 = потеря SOF
+// 2 = нет HSERDY (кварц 25 МГц не стартовал), 3 = HSE -> 48MHz ОК, 4 = SOF идет,
+// 5 = SETUP/DATA, 6 = CONFIGURED, 7 = HSE ОК, но не залочился PLL,
+// 8 = ошибка инициализации OTG_FS, 9 = потеря SOF
 volatile uint8_t  g_stage = 2U;
 volatile uint32_t g_resetCount = 0U;
 
@@ -506,6 +509,13 @@ inline void spinNops(uint32_t count) {
     }
 }
 
+inline void delay15msHsi() {
+    // На HSI 16 МГц ~60 000 итераций дают ~15-20 мс до SysTick
+    for (volatile uint32_t i = 0U; i < 60000UL; ++i) {
+        nopDelay();
+    }
+}
+
 inline void ledOn() {
     gpioC()->BSRR = (LED_PIN_MASK << 16U);
 }
@@ -574,7 +584,7 @@ void updateOrderedBlink(uint32_t nowMs) {
         if (g_sofActive && ((nowMs - g_lastSofMs) > SOF_TIMEOUT_MS)) {
             g_sofActive = false;
             ++g_sofLossCount;
-            if (!g_usbConfigured && g_stage != 8U) {
+            if (!g_usbConfigured && g_stage != 8U && g_stage != 7U) {
                 if (g_sofEverSeen && g_stage == 4U) {
                     g_stage = 9U;
                 } else if (g_pll48Locked && g_stage != 9U) {
@@ -676,6 +686,9 @@ bool startHsePll48() {
     g_pll48Locked = false;
     g_usbClkHz = 0U;
     g_pllWaitCycles = 0U;
+    g_clockFailReason = 0U;
+
+    rcc()->CIR = RCC_CIR_CLEAR_ALL;
     rcc()->CIR = 0U;
 
     constexpr PllConfig pllCfg = computeHsePll48(HSE_CLOCK_HZ);
@@ -689,17 +702,15 @@ bool startHsePll48() {
         nopDelay();
     }
 
-    if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) != RCC_CFGR_SWS_HSI) {
-        rcc()->CFGR = (rcc()->CFGR & ~RCC_CFGR_SW_MASK) | RCC_CFGR_SW_HSI;
-        for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
-            if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) == RCC_CFGR_SWS_HSI) {
-                break;
-            }
-            nopDelay();
+    rcc()->CFGR = (rcc()->CFGR & ~RCC_CFGR_SW_MASK) | RCC_CFGR_SW_HSI;
+    for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
+        if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) == RCC_CFGR_SWS_HSI) {
+            break;
         }
+        nopDelay();
     }
 
-    rcc()->CR &= ~RCC_CR_PLLON;
+    rcc()->CR &= ~(RCC_CR_PLLON | RCC_CR_CSSON);
     for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
         if ((rcc()->CR & RCC_CR_PLLRDY) == 0U) {
             break;
@@ -707,8 +718,19 @@ bool startHsePll48() {
         nopDelay();
     }
 
-    rcc()->CR &= ~RCC_CR_HSEBYP;
+    rcc()->CR &= ~(RCC_CR_HSEON | RCC_CR_HSEBYP);
+    for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
+        if ((rcc()->CR & RCC_CR_HSERDY) == 0U) {
+            break;
+        }
+        nopDelay();
+    }
+    __asm volatile("dsb" : : : "memory");
+
     rcc()->CR |= RCC_CR_HSEON;
+    __asm volatile("dsb" : : : "memory");
+    delay15msHsi();
+
     bool hseReady = false;
     for (uint32_t wait = 0U; wait < HSE_READY_TIMEOUT; ++wait) {
         if ((rcc()->CR & RCC_CR_HSERDY) != 0U) {
@@ -721,6 +743,7 @@ bool startHsePll48() {
     if (!hseReady) {
         rcc()->CR &= ~RCC_CR_HSEON;
         g_sysClkHz = HSI_CLOCK_HZ;
+        g_clockFailReason = 1U;
         return false;
     }
 
@@ -737,6 +760,7 @@ bool startHsePll48() {
                      (pllCfg.n << RCC_PLLCFGR_PLLN_Pos) |
                      (pllCfg.pReg << RCC_PLLCFGR_PLLP_Pos) |
                      (pllCfg.q << RCC_PLLCFGR_PLLQ_Pos);
+    __asm volatile("dsb" : : : "memory");
 
     rcc()->CR |= RCC_CR_PLLON;
     bool pllLocked = false;
@@ -754,6 +778,7 @@ bool startHsePll48() {
         flash()->ACR = (flash()->ACR & ~FLASH_ACR_LATENCY_MASK) | FLASH_ACR_LATENCY_0WS;
         rcc()->CFGR &= ~(RCC_CFGR_HPRE_MASK | RCC_CFGR_PPRE1_MASK | RCC_CFGR_PPRE2_MASK);
         g_sysClkHz = HSI_CLOCK_HZ;
+        g_clockFailReason = 2U;
         rcc()->CIR = RCC_CIR_CLEAR_ALL;
         return false;
     }
@@ -772,6 +797,7 @@ bool startHsePll48() {
 
     if (!swOk) {
         g_sysClkHz = HSI_CLOCK_HZ;
+        g_clockFailReason = 3U;
         return false;
     }
 
@@ -785,6 +811,7 @@ bool startHsePll48() {
 
     if (!srcIsHse || m == 0U || pDiv == 0U || q == 0U) {
         g_sysClkHz = HSI_CLOCK_HZ;
+        g_clockFailReason = 2U;
         return false;
     }
 
@@ -796,6 +823,9 @@ bool startHsePll48() {
     g_usbClkHz = usbHz;
     g_pll48Locked = (sysHz == PLL_SYSCLK_HZ) && (usbHz == USB_TARGET_HZ);
 
+    if (!g_pll48Locked) {
+        g_clockFailReason = 2U;
+    }
     return g_pll48Locked;
 }
 
@@ -821,7 +851,7 @@ void configureGpio() {
     gpioC()->PUPDR &= ~(3U << (LED_PIN_NUM * 2U));
     ledOff();
 
-    // PA9 (VBUS): в режиме input без подтяжки (используется как OTG_FS_VBUS при ENABLE_PA9_VBUS_SENSE)
+    // PA9 (VBUS): вход без подтяжки (используется как OTG_FS_VBUS при ENABLE_PA9_VBUS_SENSE)
     gpioA()->MODER &= ~(3U << (9U * 2U));
     gpioA()->OTYPER &= ~(1U << 9U);
     gpioA()->PUPDR &= ~(3U << (9U * 2U));
@@ -1505,7 +1535,13 @@ int main(void) {
     configureGpio();
     readMcuRevisionInfo();
 
-    g_stage = g_pll48Locked ? 3U : 2U;
+    if (g_pll48Locked) {
+        g_stage = 3U;
+    } else if (g_clockFailReason == 2U || g_clockFailReason == 3U) {
+        g_stage = 7U;
+    } else {
+        g_stage = 2U;
+    }
     indicateStageBlocking(g_stage);
 
     if (!initXfireUsbHid()) {
