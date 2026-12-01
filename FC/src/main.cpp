@@ -12,9 +12,9 @@ extern "C" {
     void Reset_Handler(void);
     void SystemInit(void);
     void Default_Handler(void);
+    void HardFault_Handler(void);
 
     void NMI_Handler(void)            __attribute__((weak, alias("Default_Handler")));
-    void HardFault_Handler(void)      __attribute__((weak, alias("Default_Handler")));
     void MemManage_Handler(void)      __attribute__((weak, alias("Default_Handler")));
     void BusFault_Handler(void)       __attribute__((weak, alias("Default_Handler")));
     void UsageFault_Handler(void)     __attribute__((weak, alias("Default_Handler")));
@@ -34,6 +34,11 @@ constexpr uint32_t HSI_CLOCK_HZ       = 16000000UL;
 constexpr uint32_t HSE_CLOCK_HZ       = 25000000UL;
 constexpr uint32_t PLL_SYSCLK_HZ      = 48000000UL;
 constexpr uint32_t USB_TARGET_HZ      = 48000000UL;
+
+// Большие таймауты для медленного / туго запускающегося кварца 25 МГц
+constexpr uint32_t HSE_READY_TIMEOUT  = 8000000UL;
+constexpr uint32_t PLL_READY_TIMEOUT  = 8000000UL;
+constexpr uint32_t SW_PLL_TIMEOUT     = 4000000UL;
 
 constexpr uint32_t PERIPH_BASE_ADDR   = 0x40000000UL;
 constexpr uint32_t APB1PERIPH_BASE    = PERIPH_BASE_ADDR + 0x00000UL;
@@ -279,8 +284,8 @@ constexpr uint16_t XFIRE_PID     = 0xAF11U;
 constexpr uint32_t LED_PIN_NUM   = 13U;
 constexpr uint32_t LED_PIN_MASK  = (1U << LED_PIN_NUM);
 
-constexpr uint32_t STEP_INTERVAL_MS = 400U;
-constexpr uint32_t SERIES_PAUSE_MS  = 1400U;
+constexpr uint32_t STEP_INTERVAL_MS = 350U;
+constexpr uint32_t SERIES_PAUSE_MS  = 1300U;
 
 constexpr uint8_t kXfireHidReportDesc[] = {
     0x06, 0x00, 0xFF,
@@ -372,11 +377,15 @@ volatile uint32_t g_tickMs = 0U;
 volatile uint32_t g_sysClkHz = HSI_CLOCK_HZ;
 volatile uint32_t g_usbClkHz = 0U;
 volatile bool     g_hse48Locked = false;
+volatile uint32_t g_hseWaitCycles = 0U;
+volatile uint32_t g_pllWaitCycles = 0U;
+
 volatile bool     g_usbConfigured = false;
 volatile bool     g_hasNewRx = false;
 volatile bool     g_txBusy = false;
 volatile bool     g_hasPendingTx = false;
 
+// 2 = HSE 25MHz не завелся (HSI), 3 = HSE 25MHz -> 48MHz завелся, 5 = SETUP, 6 = CONFIGURED
 volatile uint8_t  g_stage = 2U;
 volatile uint32_t g_resetCount = 0U;
 
@@ -414,6 +423,12 @@ inline void exitCritical(uint32_t primask) {
 
 inline void nopDelay() {
     __asm volatile("nop");
+}
+
+inline void spinNops(uint32_t count) {
+    for (volatile uint32_t i = 0U; i < count; ++i) {
+        nopDelay();
+    }
 }
 
 inline void ledOn() {
@@ -500,13 +515,17 @@ void applyUsbPhyPowerAndVbus() {
     otgReg(OTG_GOTGCTL_OFF) |= (GOTGCTL_BVALOEN | GOTGCTL_BVALOVAL);
 }
 
-bool configureHse25Pll48Usb() {
+// Диагностика запуска кварца 25 МГц (включая медленный старт) и PLL -> 48 МГц
+bool diagnoseAndStartHse25Pll48() {
     g_hse48Locked = false;
     g_usbClkHz = 0U;
+    g_hseWaitCycles = 0U;
+    g_pllWaitCycles = 0U;
     rcc()->CIR = 0U;
 
+    // 1. Включаем HSI как базовый тактовый источник на время настройки
     rcc()->CR |= RCC_CR_HSION;
-    for (uint32_t wait = 0U; wait < 300000U; ++wait) {
+    for (uint32_t wait = 0U; wait < 500000U; ++wait) {
         if ((rcc()->CR & RCC_CR_HSIRDY) != 0U) {
             break;
         }
@@ -515,7 +534,7 @@ bool configureHse25Pll48Usb() {
 
     if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) != RCC_CFGR_SWS_HSI) {
         rcc()->CFGR = (rcc()->CFGR & ~RCC_CFGR_SW_MASK) | RCC_CFGR_SW_HSI;
-        for (uint32_t wait = 0U; wait < 500000U; ++wait) {
+        for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
             if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) == RCC_CFGR_SWS_HSI) {
                 break;
             }
@@ -523,18 +542,28 @@ bool configureHse25Pll48Usb() {
         }
     }
 
+    // 2. Отключаем PLL перед перенастройкой
     rcc()->CR &= ~RCC_CR_PLLON;
-    for (uint32_t wait = 0U; wait < 300000U; ++wait) {
+    for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
         if ((rcc()->CR & RCC_CR_PLLRDY) == 0U) {
             break;
         }
         nopDelay();
     }
 
+    // 3. Включаем PWR и VOS Scale 1 до подачи повышенной частоты
+    rcc()->APB1ENR |= RCC_APB1ENR_PWREN;
+    (void)rcc()->APB1ENR;
+    pwr()->CR = (pwr()->CR & ~PWR_CR_VOS_MASK) | PWR_CR_VOS_SCALE1;
+
+    // 4. Запускаем внешний кварц 25 МГц с увеличенным окном для медленного старта
     rcc()->CR &= ~RCC_CR_HSEBYP;
     rcc()->CR |= RCC_CR_HSEON;
+    spinNops(4000U);
+
     bool hseReady = false;
-    for (uint32_t wait = 0U; wait < 1500000U; ++wait) {
+    for (uint32_t wait = 0U; wait < HSE_READY_TIMEOUT; ++wait) {
+        ++g_hseWaitCycles;
         if ((rcc()->CR & RCC_CR_HSERDY) != 0U) {
             hseReady = true;
             break;
@@ -543,6 +572,7 @@ bool configureHse25Pll48Usb() {
     }
 
     if (!hseReady) {
+        rcc()->CR &= ~RCC_CR_HSEON;
         flash()->ACR = (flash()->ACR & ~FLASH_ACR_LATENCY_MASK) | FLASH_ACR_LATENCY_0WS;
         rcc()->CFGR &= ~(RCC_CFGR_HPRE_MASK | RCC_CFGR_PPRE1_MASK | RCC_CFGR_PPRE2_MASK);
         g_sysClkHz = HSI_CLOCK_HZ;
@@ -550,12 +580,10 @@ bool configureHse25Pll48Usb() {
         return false;
     }
 
-    rcc()->APB1ENR |= RCC_APB1ENR_PWREN;
-    (void)rcc()->APB1ENR;
-    pwr()->CR = (pwr()->CR & ~PWR_CR_VOS_MASK) | PWR_CR_VOS_SCALE1;
+    // Дополнительная выдержка после готовности медленного кварца
+    spinNops(20000U);
 
     flash()->ACR = FLASH_ACR_ICEN | FLASH_ACR_DCEN | FLASH_ACR_PRFTEN | FLASH_ACR_LATENCY_1WS;
-
     rcc()->CFGR &= ~(RCC_CFGR_HPRE_MASK | RCC_CFGR_PPRE1_MASK | RCC_CFGR_PPRE2_MASK);
     rcc()->CFGR |= (RCC_CFGR_HPRE_DIV1 | RCC_CFGR_PPRE1_DIV2 | RCC_CFGR_PPRE2_DIV1);
 
@@ -565,7 +593,7 @@ bool configureHse25Pll48Usb() {
     // USB48M = 192 MHz / PLLQ (4) = 48 MHz (PLLSRC = HSE)
     constexpr uint32_t PLLM_VAL     = 25U;
     constexpr uint32_t PLLN_VAL     = 192U;
-    constexpr uint32_t PLLP_REG_VAL = 1U; // 0: /2, 1: /4, 2: /6, 3: /8
+    constexpr uint32_t PLLP_REG_VAL = 1U;
     constexpr uint32_t PLLQ_VAL     = 4U;
 
     rcc()->PLLCFGR = RCC_PLLCFGR_PLLSRC_HSE |
@@ -576,7 +604,8 @@ bool configureHse25Pll48Usb() {
 
     rcc()->CR |= RCC_CR_PLLON;
     bool pllLocked = false;
-    for (uint32_t wait = 0U; wait < 1500000U; ++wait) {
+    for (uint32_t wait = 0U; wait < PLL_READY_TIMEOUT; ++wait) {
+        ++g_pllWaitCycles;
         if ((rcc()->CR & RCC_CR_PLLRDY) != 0U) {
             pllLocked = true;
             break;
@@ -585,7 +614,7 @@ bool configureHse25Pll48Usb() {
     }
 
     if (!pllLocked) {
-        rcc()->CR &= ~RCC_CR_HSEON;
+        rcc()->CR &= ~(RCC_CR_PLLON | RCC_CR_HSEON);
         flash()->ACR = (flash()->ACR & ~FLASH_ACR_LATENCY_MASK) | FLASH_ACR_LATENCY_0WS;
         rcc()->CFGR &= ~(RCC_CFGR_HPRE_MASK | RCC_CFGR_PPRE1_MASK | RCC_CFGR_PPRE2_MASK);
         g_sysClkHz = HSI_CLOCK_HZ;
@@ -595,7 +624,7 @@ bool configureHse25Pll48Usb() {
 
     rcc()->CFGR = (rcc()->CFGR & ~RCC_CFGR_SW_MASK) | RCC_CFGR_SW_PLL;
     bool swOk = false;
-    for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
+    for (uint32_t wait = 0U; wait < SW_PLL_TIMEOUT; ++wait) {
         if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) == RCC_CFGR_SWS_PLL) {
             swOk = true;
             break;
@@ -610,6 +639,7 @@ bool configureHse25Pll48Usb() {
         return false;
     }
 
+    // Проверка факта переключения и реальных значений делителей/множителей
     const uint32_t pllcfgr = rcc()->PLLCFGR;
     const bool srcIsHse = ((pllcfgr & RCC_PLLCFGR_PLLSRC_HSE) != 0U);
     const uint32_t m = (pllcfgr >> RCC_PLLCFGR_PLLM_Pos) & 0x3FU;
@@ -702,7 +732,7 @@ void readFifoWords(uint8_t* dst, uint16_t len) {
 void flushTxFifo(uint32_t num) {
     otgReg(OTG_GRSTCTL_OFF) = GRSTCTL_TXFFLSH | (num << 6);
     uint32_t guard = 0U;
-    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_TXFFLSH) != 0U && guard < 200000U) {
+    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_TXFFLSH) != 0U && guard < 1000000U) {
         ++guard;
         nopDelay();
     }
@@ -711,7 +741,7 @@ void flushTxFifo(uint32_t num) {
 void flushRxFifo() {
     otgReg(OTG_GRSTCTL_OFF) = GRSTCTL_RXFFLSH;
     uint32_t guard = 0U;
-    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_RXFFLSH) != 0U && guard < 200000U) {
+    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_RXFFLSH) != 0U && guard < 1000000U) {
         ++guard;
         nopDelay();
     }
@@ -890,7 +920,7 @@ void handleSetupPacket(const uint8_t setup[8]) {
                                              DIEPCTL_SD0PID | DIEPCTL_SNAK | XFIRE_EP_SIZE;
                 armEp1Out64(true);
             } else {
-                g_stage = 5U;
+                g_stage = g_hse48Locked ? 3U : 2U;
                 otgReg(OTG_DIEPCTL1_OFF) = 0U;
                 otgReg(OTG_DOEPCTL1_OFF) = 0U;
             }
@@ -981,9 +1011,7 @@ void initXfireUsbHid() {
     (void)rcc()->APB2ENR;
 
     rcc()->AHB2RSTR |= RCC_AHB2RSTR_OTGFSRST;
-    for (volatile uint32_t i = 0U; i < 4000U; ++i) {
-        nopDelay();
-    }
+    spinNops(4000U);
     rcc()->AHB2RSTR &= ~RCC_AHB2RSTR_OTGFSRST;
 
     rcc()->AHB2ENR |= RCC_AHB2ENR_OTGFSEN;
@@ -995,7 +1023,7 @@ void initXfireUsbHid() {
 
     otgReg(OTG_GRSTCTL_OFF) |= GRSTCTL_CSRST;
     uint32_t rstGuard = 0U;
-    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_CSRST) != 0U && rstGuard < 200000U) {
+    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_CSRST) != 0U && rstGuard < 1000000U) {
         ++rstGuard;
         nopDelay();
     }
@@ -1170,19 +1198,27 @@ void handleUsbInterrupt() {
 
 } // namespace
 
+extern "C" void HardFault_Handler(void) {
+    rcc()->AHB1ENR |= RCC_AHB1ENR_GPIOCEN;
+    gpioC()->MODER &= ~(3U << (LED_PIN_NUM * 2U));
+    gpioC()->MODER |=  (1U << (LED_PIN_NUM * 2U));
+    while (true) {
+        ledOn();
+        spinNops(250000U);
+        ledOff();
+        spinNops(250000U);
+    }
+}
+
 extern "C" void Default_Handler(void) {
     rcc()->AHB1ENR |= RCC_AHB1ENR_GPIOCEN;
     gpioC()->MODER &= ~(3U << (LED_PIN_NUM * 2U));
     gpioC()->MODER |=  (1U << (LED_PIN_NUM * 2U));
     while (true) {
         ledOn();
-        for (volatile uint32_t i = 0U; i < 80000U; ++i) {
-            nopDelay();
-        }
+        spinNops(1800000U);
         ledOff();
-        for (volatile uint32_t i = 0U; i < 80000U; ++i) {
-            nopDelay();
-        }
+        spinNops(1800000U);
     }
 }
 
@@ -1225,7 +1261,7 @@ extern "C" void SystemInit(void) {
     __asm volatile("dsb");
     __asm volatile("isb");
 
-    (void)configureHse25Pll48Usb();
+    (void)diagnoseAndStartHse25Pll48();
 }
 
 extern "C" void SysTick_Handler(void) {
@@ -1283,9 +1319,9 @@ static_assert((16U + OTG_FS_WKUP_IRQ_NUM) == 58U, "OTG_FS_WKUP_IRQHandler vector
 int main(void) {
     configureSysTick();
     configureGpio();
-    indicateStageBlocking(1U);
 
     g_stage = g_hse48Locked ? 3U : 2U;
+    indicateStageBlocking(g_stage);
 
     initXfireUsbHid();
 
