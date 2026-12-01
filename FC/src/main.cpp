@@ -30,11 +30,18 @@ int main(void);
 
 namespace {
 
+// Стандартный кварц на Black Pill STM32F411: 25 МГц
+constexpr uint32_t HSE_CLOCK_HZ       = 25000000UL;
 constexpr uint32_t HSI_CLOCK_HZ       = 16000000UL;
 constexpr uint32_t PLL_SYSCLK_HZ      = 48000000UL;
 constexpr uint32_t USB_TARGET_HZ      = 48000000UL;
+constexpr uint32_t VCO_TARGET_HZ      = 192000000UL;
+
+// Включите true только если PA9 на вашей плате физически подключен к VBUS
+constexpr bool     ENABLE_PA9_VBUS_SENSE = false;
 
 constexpr uint32_t HSI_READY_TIMEOUT  = 1000000UL;
+constexpr uint32_t HSE_READY_TIMEOUT  = 2000000UL;
 constexpr uint32_t PLL_READY_TIMEOUT  = 4000000UL;
 constexpr uint32_t SW_PLL_TIMEOUT     = 2000000UL;
 
@@ -50,6 +57,7 @@ constexpr uint32_t RCC_BASE_ADDR      = AHB1PERIPH_BASE + 0x3800UL;
 constexpr uint32_t FLASH_R_BASE_ADDR  = AHB1PERIPH_BASE + 0x3C00UL;
 constexpr uint32_t PWR_BASE_ADDR      = APB1PERIPH_BASE + 0x7000UL;
 constexpr uint32_t USB_OTG_FS_BASE    = AHB2PERIPH_BASE + 0x0000UL;
+constexpr uint32_t DBGMCU_BASE_ADDR   = 0xE0042000UL;
 
 constexpr uint32_t SCS_BASE_ADDR      = 0xE000E000UL;
 constexpr uint32_t SCB_VTOR_ADDR      = SCS_BASE_ADDR + 0x0D08UL;
@@ -188,6 +196,10 @@ struct FlashReg {
     volatile uint32_t ACR;
 };
 
+struct DbgMcuReg {
+    volatile uint32_t IDCODE;
+};
+
 struct SysTickReg {
     volatile uint32_t CTRL;
     volatile uint32_t LOAD;
@@ -214,6 +226,7 @@ inline GpioReg*    gpioC()   { return reinterpret_cast<GpioReg*>(GPIOC_BASE_ADDR
 inline RccReg*     rcc()     { return reinterpret_cast<RccReg*>(RCC_BASE_ADDR); }
 inline PwrReg*     pwr()     { return reinterpret_cast<PwrReg*>(PWR_BASE_ADDR); }
 inline FlashReg*   flash()   { return reinterpret_cast<FlashReg*>(FLASH_R_BASE_ADDR); }
+inline DbgMcuReg*  dbgMcu()  { return reinterpret_cast<DbgMcuReg*>(DBGMCU_BASE_ADDR); }
 inline SysTickReg* sysTick() { return reinterpret_cast<SysTickReg*>(SYSTICK_BASE_ADDR); }
 inline NvicReg*    nvic()    { return reinterpret_cast<NvicReg*>(NVIC_BASE_ADDR); }
 
@@ -229,6 +242,7 @@ inline volatile uint32_t& otgFifo(uint32_t epNum) {
 constexpr uint32_t RCC_CR_HSION           = (1U << 0);
 constexpr uint32_t RCC_CR_HSIRDY          = (1U << 1);
 constexpr uint32_t RCC_CR_HSEON           = (1U << 16);
+constexpr uint32_t RCC_CR_HSERDY          = (1U << 17);
 constexpr uint32_t RCC_CR_HSEBYP          = (1U << 18);
 constexpr uint32_t RCC_CR_PLLON           = (1U << 24);
 constexpr uint32_t RCC_CR_PLLRDY          = (1U << 25);
@@ -261,6 +275,7 @@ constexpr uint32_t RCC_AHB2RSTR_OTGFSRST  = (1U << 7);
 constexpr uint32_t RCC_AHB2ENR_OTGFSEN    = (1U << 7);
 constexpr uint32_t RCC_APB1ENR_PWREN      = (1U << 28);
 constexpr uint32_t RCC_APB2ENR_SYSCFGEN   = (1U << 14);
+constexpr uint32_t RCC_APB2ENR_DBGMCUEN = (1U << 22);
 
 constexpr uint32_t PWR_CR_VOS_MASK        = (3U << 14);
 constexpr uint32_t PWR_CR_VOS_SCALE1      = (3U << 14);
@@ -283,8 +298,14 @@ constexpr uint16_t XFIRE_PID     = 0xAF11U;
 constexpr uint32_t LED_PIN_NUM   = 13U;
 constexpr uint32_t LED_PIN_MASK  = (1U << LED_PIN_NUM);
 
-constexpr uint32_t STEP_INTERVAL_MS = 350U;
-constexpr uint32_t SERIES_PAUSE_MS  = 1300U;
+// Все длительности и паузы индикации строго не короче 500 мс
+constexpr uint32_t STAGE_PULSE_MS       = 500U;
+constexpr uint32_t STAGE_GAP_MS         = 500U;
+constexpr uint32_t STAGE_CYCLE_PAUSE_MS = 1500U;
+constexpr uint32_t SOF_PULSE_MS         = 500U;
+constexpr uint32_t SOF_GAP_MS           = 500U;
+constexpr uint32_t SOF_MIN_INTERVAL_MS  = 2500U;
+constexpr uint32_t SOF_TIMEOUT_MS       = 500U;
 
 constexpr uint8_t kXfireHidReportDesc[] = {
     0x06, 0x00, 0xFF,
@@ -375,25 +396,45 @@ constexpr uint8_t kLangDesc[4] = { 4U, 0x03U, 0x09U, 0x04U };
 volatile uint32_t g_tickMs = 0U;
 volatile uint32_t g_sysClkHz = HSI_CLOCK_HZ;
 volatile uint32_t g_usbClkHz = 0U;
-volatile bool     g_hsi16_48Locked = false;
+volatile bool     g_pll48Locked = false;
 volatile uint32_t g_pllWaitCycles = 0U;
+
 volatile uint32_t g_sofCount = 0U;
 volatile uint32_t g_lastSofMs = 0U;
+volatile uint32_t g_sofLossCount = 0U;
+volatile bool     g_sofActive = false;
+volatile bool     g_sofEverSeen = false;
+volatile bool     g_sofMarkRequested = false;
+
+volatile uint32_t g_mcuIdcode = 0U;
+volatile uint16_t g_mcuDevId = 0U;
+volatile uint16_t g_mcuRevId = 0U;
+volatile char     g_mcuRevChar = '?';
 
 volatile bool     g_usbConfigured = false;
 volatile bool     g_hasNewRx = false;
 volatile bool     g_txBusy = false;
 volatile bool     g_hasPendingTx = false;
 
-// 2 = PLL не залочился (остались на 16 МГц), 3 = HSI 16MHz -> 48MHz ОК, 4 = SOF идет, 5 = SETUP/DATA, 6 = CONFIGURED
+// Коды стадий/диагностики (число импульсов):
+// 2 = PLL не залочился (HSI 16 МГц), 3 = HSE -> 48MHz ОК, 4 = SOF идет,
+// 5 = SETUP/DATA, 6 = CONFIGURED, 8 = ошибка инициализации OTG_FS, 9 = потеря SOF
 volatile uint8_t  g_stage = 2U;
 volatile uint32_t g_resetCount = 0U;
 
-uint8_t  g_blinkTarget = 2U;
-uint8_t  g_blinkCount  = 0U;
-bool     g_blinkLedOn  = false;
-bool     g_blinkPause  = false;
-uint32_t g_blinkMarkMs = 0U;
+enum class BlinkPhase : uint8_t {
+    StageOn,
+    StageOff,
+    StagePause,
+    SofOn,
+    SofOff
+};
+
+BlinkPhase g_blinkPhase      = BlinkPhase::StagePause;
+uint8_t    g_blinkTarget     = 2U;
+uint8_t    g_blinkDonePulses = 0U;
+uint32_t   g_blinkMarkMs     = 0U;
+uint32_t   g_lastSofMarkMs   = 0U;
 
 uint8_t  g_rxBuf[XFIRE_EP_SIZE] = {0};
 uint8_t  g_txBuf[XFIRE_EP_SIZE] = {0};
@@ -409,6 +450,40 @@ const uint8_t*          g_ep0TxPtr = nullptr;
 volatile uint16_t       g_ep0TxRemaining = 0U;
 volatile bool           g_ep0TxNeedsZeroZlp = false;
 volatile bool           g_ep0ExpectOutData = false;
+
+struct PllConfig {
+    uint32_t m;
+    uint32_t n;
+    uint32_t pReg;
+    uint32_t q;
+    bool     valid;
+};
+
+constexpr PllConfig computeHsePll48(uint32_t hseHz) {
+    for (uint32_t m = 2U; m <= 63U; ++m) {
+        if ((hseHz % m) != 0U) {
+            continue;
+        }
+        const uint32_t vcoIn = hseHz / m;
+        if (vcoIn < 1000000UL || vcoIn > 2000000UL) {
+            continue;
+        }
+        if ((VCO_TARGET_HZ % vcoIn) != 0U) {
+            continue;
+        }
+        const uint32_t n = VCO_TARGET_HZ / vcoIn;
+        if (n < 50U || n > 432U) {
+            continue;
+        }
+        constexpr uint32_t q = VCO_TARGET_HZ / USB_TARGET_HZ;
+        constexpr uint32_t pDiv = VCO_TARGET_HZ / PLL_SYSCLK_HZ;
+        static_assert(q >= 2U && q <= 15U, "Invalid PLLQ");
+        static_assert(pDiv == 2U || pDiv == 4U || pDiv == 6U || pDiv == 8U, "Invalid PLLP");
+        const uint32_t pReg = (pDiv / 2U) - 1U;
+        return PllConfig{m, n, pReg, q, true};
+    }
+    return PllConfig{0U, 0U, 0U, 0U, false};
+}
 
 inline uint32_t enterCritical() {
     uint32_t primask = 0U;
@@ -453,89 +528,165 @@ void delayMs(uint32_t ms) {
     }
 }
 
+char decodeRevisionLetter(uint16_t revId) {
+    switch (revId) {
+        case 0x1000U: return 'A';
+        case 0x1001U: return 'Z';
+        case 0x1003U: return '1';
+        case 0x1007U: return '2';
+        case 0x1008U: return '3';
+        case 0x1010U: return '4';
+        case 0x1018U: return '5';
+        case 0x2000U: return 'B';
+        default:      return 'X';
+    }
+}
+
+void readMcuRevisionInfo() {
+    rcc()->APB2ENR |= RCC_APB2ENR_DBGMCUEN;
+    (void)rcc()->APB2ENR;
+
+    const uint32_t idcode = dbgMcu()->IDCODE;
+    const uint16_t devId  = static_cast<uint16_t>(idcode & 0x0FFFU);
+    const uint16_t revId  = static_cast<uint16_t>((idcode >> 16) & 0xFFFFU);
+
+    g_mcuIdcode  = idcode;
+    g_mcuDevId   = devId;
+    g_mcuRevId   = revId;
+    g_mcuRevChar = decodeRevisionLetter(revId);
+}
+
 void indicateStageBlocking(uint8_t pulses) {
     for (uint8_t i = 0U; i < pulses; ++i) {
         ledOn();
-        delayMs(STEP_INTERVAL_MS);
+        delayMs(STAGE_PULSE_MS);
         ledOff();
-        delayMs(STEP_INTERVAL_MS);
+        delayMs(STAGE_GAP_MS);
     }
-    delayMs(STEP_INTERVAL_MS);
+    delayMs(STAGE_CYCLE_PAUSE_MS);
 }
 
-void updateStageBlinkNonBlocking(uint32_t nowMs) {
+void updateOrderedBlink(uint32_t nowMs) {
     uint8_t curStage = 0U;
+    bool sofMarkReq = false;
     {
         const uint32_t primask = enterCritical();
+        if (g_sofActive && ((nowMs - g_lastSofMs) > SOF_TIMEOUT_MS)) {
+            g_sofActive = false;
+            ++g_sofLossCount;
+            if (!g_usbConfigured && g_stage != 8U) {
+                if (g_sofEverSeen && g_stage == 4U) {
+                    g_stage = 9U;
+                } else if (g_pll48Locked && g_stage != 9U) {
+                    g_stage = 3U;
+                }
+            }
+        }
         curStage = g_stage;
+        sofMarkReq = g_sofMarkRequested;
         exitCritical(primask);
     }
 
-    if (curStage != g_blinkTarget && !g_blinkLedOn && g_blinkCount == 0U) {
-        g_blinkTarget = curStage;
-        g_blinkPause = false;
-        g_blinkMarkMs = nowMs;
-    }
-
-    if (g_blinkPause) {
-        if ((nowMs - g_blinkMarkMs) >= SERIES_PAUSE_MS) {
-            g_blinkPause = false;
-            g_blinkCount = 0U;
-            g_blinkTarget = curStage;
-            g_blinkMarkMs = nowMs;
+    switch (g_blinkPhase) {
+        case BlinkPhase::StageOn: {
+            if ((nowMs - g_blinkMarkMs) >= STAGE_PULSE_MS) {
+                ledOff();
+                ++g_blinkDonePulses;
+                g_blinkMarkMs = nowMs;
+                g_blinkPhase = (g_blinkDonePulses < g_blinkTarget)
+                                   ? BlinkPhase::StageOff
+                                   : BlinkPhase::StagePause;
+            }
+            break;
         }
-        return;
-    }
 
-    if (g_blinkCount >= g_blinkTarget) {
-        g_blinkPause = true;
-        g_blinkMarkMs = nowMs;
-        return;
-    }
-
-    if (!g_blinkLedOn) {
-        if ((nowMs - g_blinkMarkMs) >= STEP_INTERVAL_MS) {
-            ledOn();
-            g_blinkLedOn = true;
-            g_blinkMarkMs = nowMs;
+        case BlinkPhase::StageOff: {
+            if ((nowMs - g_blinkMarkMs) >= STAGE_GAP_MS) {
+                ledOn();
+                g_blinkMarkMs = nowMs;
+                g_blinkPhase  = BlinkPhase::StageOn;
+            }
+            break;
         }
-    } else {
-        if ((nowMs - g_blinkMarkMs) >= STEP_INTERVAL_MS) {
-            ledOff();
-            g_blinkLedOn = false;
-            ++g_blinkCount;
-            g_blinkMarkMs = nowMs;
+
+        case BlinkPhase::StagePause: {
+            if ((nowMs - g_blinkMarkMs) >= STAGE_CYCLE_PAUSE_MS) {
+                if (sofMarkReq && ((nowMs - g_lastSofMarkMs) >= SOF_MIN_INTERVAL_MS)) {
+                    const uint32_t primask = enterCritical();
+                    g_sofMarkRequested = false;
+                    exitCritical(primask);
+
+                    g_lastSofMarkMs = nowMs;
+                    g_blinkMarkMs   = nowMs;
+                    g_blinkPhase    = BlinkPhase::SofOn;
+                    ledOn();
+                } else {
+                    g_blinkTarget     = curStage;
+                    g_blinkDonePulses = 0U;
+                    g_blinkMarkMs     = nowMs;
+                    g_blinkPhase      = BlinkPhase::StageOn;
+                    ledOn();
+                }
+            }
+            break;
+        }
+
+        case BlinkPhase::SofOn: {
+            if ((nowMs - g_blinkMarkMs) >= SOF_PULSE_MS) {
+                ledOff();
+                g_blinkMarkMs = nowMs;
+                g_blinkPhase  = BlinkPhase::SofOff;
+            }
+            break;
+        }
+
+        case BlinkPhase::SofOff: {
+            if ((nowMs - g_blinkMarkMs) >= SOF_GAP_MS) {
+                g_blinkTarget     = curStage;
+                g_blinkDonePulses = 0U;
+                g_blinkMarkMs     = nowMs;
+                g_blinkPhase      = BlinkPhase::StageOn;
+                ledOn();
+            }
+            break;
         }
     }
 }
 
+// На STM32F411 подтяжка D+ встроена в ядро USB_OTG_FS (управляется DCTL_SDIS / GCCFG_PWRDWN),
+// отдельного GPIO-транзистора подтяжки на плате Black Pill нет.
+// PA9 настраивается на VBUS sensing только при ENABLE_PA9_VBUS_SENSE == true.
 void applyUsbPhyPowerAndVbus() {
-    otgReg(OTG_GCCFG_OFF) &= ~(GCCFG_VBUSASEN | GCCFG_VBUSBSEN);
-    otgReg(OTG_GCCFG_OFF) |= (GCCFG_PWRDWN | GCCFG_NOVBUSSENS);
-    otgReg(OTG_GOTGCTL_OFF) |= (GOTGCTL_BVALOEN | GOTGCTL_BVALOVAL);
+    uint32_t gccfg = otgReg(OTG_GCCFG_OFF);
+    gccfg &= ~(GCCFG_VBUSASEN | GCCFG_VBUSBSEN | GCCFG_NOVBUSSENS);
+    gccfg |= GCCFG_PWRDWN;
+
+    if constexpr (ENABLE_PA9_VBUS_SENSE) {
+        gccfg |= GCCFG_VBUSBSEN;
+        otgReg(OTG_GCCFG_OFF) = gccfg;
+        otgReg(OTG_GOTGCTL_OFF) &= ~(GOTGCTL_BVALOEN | GOTGCTL_BVALOVAL);
+    } else {
+        gccfg |= GCCFG_NOVBUSSENS;
+        otgReg(OTG_GCCFG_OFF) = gccfg;
+        otgReg(OTG_GOTGCTL_OFF) |= (GOTGCTL_BVALOEN | GOTGCTL_BVALOVAL);
+    }
 }
 
-// Внутренний генератор HSI 16 МГц -> PLLM(16) = 1 МГц -> PLLN(192) = 192 МГц VCO
-// SYSCLK = 192 / PLLP(4 -> reg=1) = 48 МГц, USB48M = 192 / PLLQ(4) = 48 МГц
-bool startHsi16Pll48() {
-    g_hsi16_48Locked = false;
+bool startHsePll48() {
+    g_pll48Locked = false;
     g_usbClkHz = 0U;
     g_pllWaitCycles = 0U;
     rcc()->CIR = 0U;
 
-    // 1. Включаем внутренний HSI 16 МГц и переключаем SYSCLK на HSI
+    constexpr PllConfig pllCfg = computeHsePll48(HSE_CLOCK_HZ);
+    static_assert(pllCfg.valid, "Cannot compute valid PLL48 settings for HSE_CLOCK_HZ");
+
     rcc()->CR |= RCC_CR_HSION;
-    bool hsiReady = false;
     for (uint32_t wait = 0U; wait < HSI_READY_TIMEOUT; ++wait) {
         if ((rcc()->CR & RCC_CR_HSIRDY) != 0U) {
-            hsiReady = true;
             break;
         }
         nopDelay();
-    }
-    if (!hsiReady) {
-        g_sysClkHz = HSI_CLOCK_HZ;
-        return false;
     }
 
     if ((rcc()->CFGR & RCC_CFGR_SWS_MASK) != RCC_CFGR_SWS_HSI) {
@@ -548,8 +699,7 @@ bool startHsi16Pll48() {
         }
     }
 
-    // 2. Отключаем PLL и внешний HSE (он нам не нужен)
-    rcc()->CR &= ~(RCC_CR_PLLON | RCC_CR_HSEON | RCC_CR_HSEBYP);
+    rcc()->CR &= ~RCC_CR_PLLON;
     for (uint32_t wait = 0U; wait < 1000000U; ++wait) {
         if ((rcc()->CR & RCC_CR_PLLRDY) == 0U) {
             break;
@@ -557,26 +707,36 @@ bool startHsi16Pll48() {
         nopDelay();
     }
 
-    // 3. Включаем PWR и VOS Scale 1
+    rcc()->CR &= ~RCC_CR_HSEBYP;
+    rcc()->CR |= RCC_CR_HSEON;
+    bool hseReady = false;
+    for (uint32_t wait = 0U; wait < HSE_READY_TIMEOUT; ++wait) {
+        if ((rcc()->CR & RCC_CR_HSERDY) != 0U) {
+            hseReady = true;
+            break;
+        }
+        nopDelay();
+    }
+
+    if (!hseReady) {
+        rcc()->CR &= ~RCC_CR_HSEON;
+        g_sysClkHz = HSI_CLOCK_HZ;
+        return false;
+    }
+
     rcc()->APB1ENR |= RCC_APB1ENR_PWREN;
     (void)rcc()->APB1ENR;
     pwr()->CR = (pwr()->CR & ~PWR_CR_VOS_MASK) | PWR_CR_VOS_SCALE1;
 
-    // 4. Настраиваем Flash (1 WS для 48 МГц) и делители шин
     flash()->ACR = FLASH_ACR_ICEN | FLASH_ACR_DCEN | FLASH_ACR_PRFTEN | FLASH_ACR_LATENCY_1WS;
     rcc()->CFGR &= ~(RCC_CFGR_HPRE_MASK | RCC_CFGR_PPRE1_MASK | RCC_CFGR_PPRE2_MASK);
     rcc()->CFGR |= (RCC_CFGR_HPRE_DIV1 | RCC_CFGR_PPRE1_DIV2 | RCC_CFGR_PPRE2_DIV1);
 
-    constexpr uint32_t PLLM_VAL     = 16U;
-    constexpr uint32_t PLLN_VAL     = 192U;
-    constexpr uint32_t PLLP_REG_VAL = 1U;
-    constexpr uint32_t PLLQ_VAL     = 4U;
-
-    rcc()->PLLCFGR = RCC_PLLCFGR_PLLSRC_HSI |
-                     (PLLM_VAL << RCC_PLLCFGR_PLLM_Pos) |
-                     (PLLN_VAL << RCC_PLLCFGR_PLLN_Pos) |
-                     (PLLP_REG_VAL << RCC_PLLCFGR_PLLP_Pos) |
-                     (PLLQ_VAL << RCC_PLLCFGR_PLLQ_Pos);
+    rcc()->PLLCFGR = RCC_PLLCFGR_PLLSRC_HSE |
+                     (pllCfg.m << RCC_PLLCFGR_PLLM_Pos) |
+                     (pllCfg.n << RCC_PLLCFGR_PLLN_Pos) |
+                     (pllCfg.pReg << RCC_PLLCFGR_PLLP_Pos) |
+                     (pllCfg.q << RCC_PLLCFGR_PLLQ_Pos);
 
     rcc()->CR |= RCC_CR_PLLON;
     bool pllLocked = false;
@@ -615,29 +775,28 @@ bool startHsi16Pll48() {
         return false;
     }
 
-    // 5. Проверяем фактические значения PLLCFGR
     const uint32_t pllcfgr = rcc()->PLLCFGR;
-    const bool srcIsHsi = ((pllcfgr & RCC_PLLCFGR_PLLSRC_HSE) == 0U);
+    const bool srcIsHse = ((pllcfgr & RCC_PLLCFGR_PLLSRC_HSE) != 0U);
     const uint32_t m = (pllcfgr >> RCC_PLLCFGR_PLLM_Pos) & 0x3FU;
     const uint32_t n = (pllcfgr >> RCC_PLLCFGR_PLLN_Pos) & 0x1FFU;
     const uint32_t pReg = (pllcfgr >> RCC_PLLCFGR_PLLP_Pos) & 0x3U;
     const uint32_t q = (pllcfgr >> RCC_PLLCFGR_PLLQ_Pos) & 0xFU;
     const uint32_t pDiv = (pReg + 1U) * 2U;
 
-    if (!srcIsHsi || m == 0U || pDiv == 0U || q == 0U) {
+    if (!srcIsHse || m == 0U || pDiv == 0U || q == 0U) {
         g_sysClkHz = HSI_CLOCK_HZ;
         return false;
     }
 
-    const uint32_t vcoHz = (HSI_CLOCK_HZ / m) * n;
+    const uint32_t vcoHz = (HSE_CLOCK_HZ / m) * n;
     const uint32_t sysHz = vcoHz / pDiv;
     const uint32_t usbHz = vcoHz / q;
 
     g_sysClkHz = sysHz;
     g_usbClkHz = usbHz;
-    g_hsi16_48Locked = (sysHz == PLL_SYSCLK_HZ) && (usbHz == USB_TARGET_HZ);
+    g_pll48Locked = (sysHz == PLL_SYSCLK_HZ) && (usbHz == USB_TARGET_HZ);
 
-    return g_hsi16_48Locked;
+    return g_pll48Locked;
 }
 
 void configureSysTick() {
@@ -662,7 +821,9 @@ void configureGpio() {
     gpioC()->PUPDR &= ~(3U << (LED_PIN_NUM * 2U));
     ledOff();
 
+    // PA9 (VBUS): в режиме input без подтяжки (используется как OTG_FS_VBUS при ENABLE_PA9_VBUS_SENSE)
     gpioA()->MODER &= ~(3U << (9U * 2U));
+    gpioA()->OTYPER &= ~(1U << 9U);
     gpioA()->PUPDR &= ~(3U << (9U * 2U));
 
     for (uint32_t pin = 11U; pin <= 12U; ++pin) {
@@ -800,11 +961,31 @@ const uint8_t* buildStringDesc(uint8_t index, uint16_t& outLen) {
         outLen = sizeof(kLangDesc);
         return kLangDesc;
     }
+
+    char serialBuf[36] = {0};
     const char* s = nullptr;
+
     if (index == 1U || index == 2U) {
         s = "XFire";
     } else if (index == 3U) {
-        s = "XFIRE-F4-HSI16-48M";
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        size_t pos = 0U;
+        const char prefix[] = "BP411-R";
+        for (size_t i = 0U; prefix[i] != '\0' && pos < sizeof(serialBuf) - 1U; ++i) {
+            serialBuf[pos++] = prefix[i];
+        }
+        serialBuf[pos++] = g_mcuRevChar;
+        serialBuf[pos++] = '-';
+        serialBuf[pos++] = kHex[(g_mcuRevId >> 12) & 0xFU];
+        serialBuf[pos++] = kHex[(g_mcuRevId >> 8) & 0xFU];
+        serialBuf[pos++] = kHex[(g_mcuRevId >> 4) & 0xFU];
+        serialBuf[pos++] = kHex[g_mcuRevId & 0xFU];
+        const char suffix[] = "-48M";
+        for (size_t i = 0U; suffix[i] != '\0' && pos < sizeof(serialBuf) - 1U; ++i) {
+            serialBuf[pos++] = suffix[i];
+        }
+        serialBuf[pos] = '\0';
+        s = serialBuf;
     } else {
         return nullptr;
     }
@@ -834,7 +1015,7 @@ void handleSetupPacket(const uint8_t setup[8]) {
     (void)wIndex;
     resetEp0TransferState();
 
-    if (g_stage < 5U) {
+    if (g_stage < 5U || g_stage == 8U || g_stage == 9U) {
         g_stage = 5U;
     }
 
@@ -896,7 +1077,7 @@ void handleSetupPacket(const uint8_t setup[8]) {
                                              DIEPCTL_SD0PID | DIEPCTL_SNAK | XFIRE_EP_SIZE;
                 armEp1Out64(true);
             } else {
-                g_stage = (g_sofCount > 0U) ? 4U : (g_hsi16_48Locked ? 3U : 2U);
+                g_stage = g_sofActive ? 4U : (g_pll48Locked ? 3U : 2U);
                 otgReg(OTG_DIEPCTL1_OFF) = 0U;
                 otgReg(OTG_DOEPCTL1_OFF) = 0U;
             }
@@ -946,10 +1127,11 @@ void onUsbReset() {
     g_txBusy = false;
     g_hasPendingTx = false;
     g_hasNewRx = false;
+    g_sofMarkRequested = false;
     resetEp0TransferState();
 
-    if (g_hsi16_48Locked && g_stage > 4U) {
-        g_stage = (g_sofCount > 0U) ? 4U : 3U;
+    if (g_pll48Locked && g_stage != 8U) {
+        g_stage = g_sofActive ? 4U : 3U;
     }
 
     otgReg(OTG_DIEPCTL1_OFF) = 0U;
@@ -983,7 +1165,7 @@ void onUsbReset() {
     armEp0OutSetup();
 }
 
-void initXfireUsbHid() {
+bool initXfireUsbHid() {
     nvic()->ICER[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
     nvic()->ICPR[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
 
@@ -999,22 +1181,30 @@ void initXfireUsbHid() {
 
     applyUsbPhyPowerAndVbus();
     otgReg(OTG_DCTL_OFF) |= DCTL_SDIS;
-    delayMs(100U);
+    delayMs(500U);
 
     otgReg(OTG_GRSTCTL_OFF) |= GRSTCTL_CSRST;
     uint32_t rstGuard = 0U;
-    while ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_CSRST) != 0U && rstGuard < 1000000U) {
+    bool csrResetDone = false;
+    while (rstGuard < 1000000U) {
+        if ((otgReg(OTG_GRSTCTL_OFF) & GRSTCTL_CSRST) == 0U) {
+            csrResetDone = true;
+            break;
+        }
         ++rstGuard;
         nopDelay();
     }
-    delayMs(10U);
+    if (!csrResetDone) {
+        return false;
+    }
+    delayMs(500U);
 
     applyUsbPhyPowerAndVbus();
     otgReg(OTG_GUSBCFG_OFF) &= ~(GUSBCFG_TOCAL_MASK | (0xFU << 10));
     otgReg(OTG_GUSBCFG_OFF) |= (GUSBCFG_PHYSEL | GUSBCFG_TRDT_16BIT | GUSBCFG_FDMOD);
-    delayMs(30U);
+    delayMs(500U);
 
-    otgReg(OTG_DCFG_OFF) = (otgReg(OTG_DCFG_OFF) & ~3U) | 3U;
+    otgReg(OTG_DCFG_OFF) = (otgReg(OTG_DCFG_OFF) & ~((0x7FU << 4) | 3U)) | 3U;
 
     otgReg(OTG_GINTSTS_OFF) = 0xFFFFFFFFUL;
     otgReg(OTG_GINTMSK_OFF) = GINT_SOF | GINT_USBRST | GINT_ENUMDNE | GINT_RXFLVL |
@@ -1025,6 +1215,7 @@ void initXfireUsbHid() {
     nvic()->ISER[OTG_FS_IRQ_NUM >> 5U] = (1U << (OTG_FS_IRQ_NUM & 31U));
 
     otgReg(OTG_DCTL_OFF) &= ~DCTL_SDIS;
+    return true;
 }
 
 bool tryFlushPendingTxUnlocked() {
@@ -1064,7 +1255,10 @@ void handleUsbInterrupt() {
         otgReg(OTG_GINTSTS_OFF) = GINT_SOF;
         ++g_sofCount;
         g_lastSofMs = g_tickMs;
-        if (g_stage < 4U) {
+        g_sofActive = true;
+        g_sofEverSeen = true;
+        g_sofMarkRequested = true;
+        if (g_stage < 4U || g_stage == 9U) {
             g_stage = 4U;
         }
     }
@@ -1085,7 +1279,7 @@ void handleUsbInterrupt() {
     uint32_t rxGuard = 0U;
     while (((otgReg(OTG_GINTSTS_OFF) & otgReg(OTG_GINTMSK_OFF) & GINT_RXFLVL) != 0U) && rxGuard < 32U) {
         ++rxGuard;
-        if (g_stage < 5U) {
+        if (g_stage < 5U || g_stage == 9U) {
             g_stage = 5U;
         }
         const uint32_t rxstsp = otgReg(OTG_GRXSTSP_OFF);
@@ -1159,7 +1353,7 @@ void handleUsbInterrupt() {
 
     gintsts = otgReg(OTG_GINTSTS_OFF) & otgReg(OTG_GINTMSK_OFF);
     if ((gintsts & GINT_OEPINT) != 0U) {
-        if (g_stage < 5U) {
+        if (g_stage < 5U || g_stage == 9U) {
             g_stage = 5U;
         }
         const uint32_t daint = otgReg(OTG_DAINT_OFF) & otgReg(OTG_DAINTMSK_OFF);
@@ -1194,9 +1388,9 @@ extern "C" void HardFault_Handler(void) {
     gpioC()->MODER |=  (1U << (LED_PIN_NUM * 2U));
     while (true) {
         ledOn();
-        spinNops(250000U);
+        spinNops(4500000U);
         ledOff();
-        spinNops(250000U);
+        spinNops(4500000U);
     }
 }
 
@@ -1206,9 +1400,9 @@ extern "C" void Default_Handler(void) {
     gpioC()->MODER |=  (1U << (LED_PIN_NUM * 2U));
     while (true) {
         ledOn();
-        spinNops(1800000U);
+        spinNops(9000000U);
         ledOff();
-        spinNops(1800000U);
+        spinNops(9000000U);
     }
 }
 
@@ -1251,7 +1445,7 @@ extern "C" void SystemInit(void) {
     __asm volatile("dsb");
     __asm volatile("isb");
 
-    (void)startHsi16Pll48();
+    (void)startHsePll48();
 }
 
 extern "C" void SysTick_Handler(void) {
@@ -1309,21 +1503,25 @@ static_assert((16U + OTG_FS_WKUP_IRQ_NUM) == 58U, "OTG_FS_WKUP_IRQHandler vector
 int main(void) {
     configureSysTick();
     configureGpio();
+    readMcuRevisionInfo();
 
-    g_stage = g_hsi16_48Locked ? 3U : 2U;
+    g_stage = g_pll48Locked ? 3U : 2U;
     indicateStageBlocking(g_stage);
 
-    initXfireUsbHid();
+    if (!initXfireUsbHid()) {
+        g_stage = 8U;
+    }
 
     const uint32_t t0 = getTickMs();
-    g_blinkTarget = g_stage;
-    g_blinkCount  = 0U;
-    g_blinkLedOn  = false;
-    g_blinkPause  = false;
-    g_blinkMarkMs = t0;
+    g_blinkTarget     = g_stage;
+    g_blinkDonePulses = 0U;
+    g_blinkMarkMs     = t0;
+    g_lastSofMarkMs   = t0;
+    g_blinkPhase      = BlinkPhase::StagePause;
+    ledOff();
 
     while (true) {
-        updateStageBlinkNonBlocking(getTickMs());
+        updateOrderedBlink(getTickMs());
 
         bool haveRx = false;
         uint8_t localRx[XFIRE_EP_SIZE] = {0};
